@@ -111,12 +111,12 @@ export class TrialReminderService {
     type: NotificationType,
     payload: { title: string; body: string },
   ) {
-    const admin = await this.groupMemberRepository.findOne({
-      where: { group_id: group.id, role: GroupRole.ADMIN },
+    const owner = await this.groupMemberRepository.findOne({
+      where: { group_id: group.id, role: GroupRole.OWNER },
     });
-    if (!admin) return;
+    if (!owner) return;
     await this.notificationsService.create({
-      userId: admin.user_id,
+      userId: owner.user_id,
       type,
       title: payload.title,
       body: payload.body,

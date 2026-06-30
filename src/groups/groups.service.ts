@@ -11,7 +11,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Group, SubscriptionStatus } from './entities/group.entity';
-import { GroupMember, GroupRole } from './entities/group-member.entity';
+import { GroupMember, GroupRole, GROUP_ROLE_RANK } from './entities/group-member.entity';
 import { GroupJoinRequest, JoinRequestStatus } from './entities/group-join-request.entity';
 import {
   GroupCreationRequest,
@@ -276,7 +276,7 @@ export class GroupsService implements OnModuleInit {
     const member = this.groupMemberRepository.create({
       group_id: group.id,
       user_id,
-      role: GroupRole.ADMIN,
+      role: GroupRole.OWNER,
     });
     await this.groupMemberRepository.save(member);
 
@@ -314,9 +314,9 @@ export class GroupsService implements OnModuleInit {
       // 이미 trial_expires_at이 있으면 건너뜀 (새로 생성된 신규 row)
       if (group.trial_expires_at) continue;
 
-      // ADMIN 멤버 중 플랫폼 관리자가 있으면 active로 승격
+      // OWNER/STAFF 멤버 중 플랫폼 관리자가 있으면 active로 승격
       const hasAdminCreator = (group.members ?? [])
-        .filter((m) => m.role === GroupRole.ADMIN)
+        .filter((m) => m.role === GroupRole.OWNER || m.role === GroupRole.STAFF)
         .some((m) => isPlatformAdmin(m.user_id));
 
       if (hasAdminCreator) {
@@ -430,8 +430,8 @@ export class GroupsService implements OnModuleInit {
         is_platform_admin: isPlatformAdmin(gm.user.id),
       }));
 
-      // 클럽장(ADMIN) 찾기
-      const admin = group.members.find((gm) => gm.role === GroupRole.ADMIN);
+      // 클럽장(OWNER) 찾기
+      const owner = group.members.find((gm) => gm.role === GroupRole.OWNER);
 
       return {
         id: group.id,
@@ -442,7 +442,7 @@ export class GroupsService implements OnModuleInit {
         created_at: group.created_at,
         memberCount: members.length,
         memberSummary: members.slice(0, 3),
-        leader_id: admin?.user_id ?? null,
+        leader_id: owner?.user_id ?? null,
         subscription_status: group.subscription_status,
         trial_started_at: group.trial_started_at,
         trial_expires_at: group.trial_expires_at,
@@ -591,27 +591,61 @@ export class GroupsService implements OnModuleInit {
   //  가입 신청 승인제
   // ──────────────────────────────────────
 
+  // ── 권한 헬퍼 (3단계 RBAC) ─────────────────────────────
+
   /**
-   * 해당 클럽의 ADMIN(클럽장) user_id를 반환합니다.
+   * 호출자의 클럽 멤버십을 반환. 멤버가 아니면 null.
    */
-  private async getAdminUserId(groupId: number): Promise<string> {
-    const admin = await this.groupMemberRepository.findOne({
-      where: { group_id: groupId, role: GroupRole.ADMIN },
+  async getMembership(groupId: number, userId: string): Promise<GroupMember | null> {
+    return this.groupMemberRepository.findOne({
+      where: { group_id: groupId, user_id: userId },
     });
-    if (!admin) throw new NotFoundException('클럽장을 찾을 수 없습니다.');
-    return admin.user_id;
   }
 
   /**
-   * 요청자가 클럽장인지 검증합니다. 아니면 403.
+   * 호출자가 OWNER인지 검증. 플랫폼 관리자는 통과.
    */
-  private async assertAdmin(groupId: number, userId: string): Promise<void> {
-    const admin = await this.groupMemberRepository.findOne({
-      where: { group_id: groupId, role: GroupRole.ADMIN },
-    });
-    if (!admin || admin.user_id !== userId) {
+  async assertOwner(groupId: number, userId: string): Promise<void> {
+    if (isPlatformAdmin(userId)) return;
+    const membership = await this.getMembership(groupId, userId);
+    if (!membership || membership.role !== GroupRole.OWNER) {
       throw new ForbiddenException('클럽장만 수행할 수 있는 작업입니다.');
     }
+  }
+
+  /**
+   * 호출자가 STAFF 이상(STAFF 또는 OWNER)인지 검증. 플랫폼 관리자는 통과.
+   */
+  async assertStaffOrAbove(groupId: number, userId: string): Promise<void> {
+    if (isPlatformAdmin(userId)) return;
+    const membership = await this.getMembership(groupId, userId);
+    if (!membership || GROUP_ROLE_RANK[membership.role] < GROUP_ROLE_RANK[GroupRole.STAFF]) {
+      throw new ForbiddenException('운영진 이상만 수행할 수 있는 작업입니다.');
+    }
+  }
+
+  /**
+   * 해당 클럽의 OWNER user_id를 반환합니다.
+   */
+  private async getOwnerUserId(groupId: number): Promise<string> {
+    const owner = await this.groupMemberRepository.findOne({
+      where: { group_id: groupId, role: GroupRole.OWNER },
+    });
+    if (!owner) throw new NotFoundException('클럽장을 찾을 수 없습니다.');
+    return owner.user_id;
+  }
+
+  /**
+   * 가입승인 권한자(OWNER + STAFF) 전원의 user_id 목록을 반환합니다.
+   */
+  private async getApproverUserIds(groupId: number): Promise<string[]> {
+    const approvers = await this.groupMemberRepository.find({
+      where: [
+        { group_id: groupId, role: GroupRole.OWNER },
+        { group_id: groupId, role: GroupRole.STAFF },
+      ],
+    });
+    return approvers.map((m) => m.user_id);
   }
 
   /**
@@ -654,8 +688,8 @@ export class GroupsService implements OnModuleInit {
     });
     const saved = await this.joinRequestRepository.save(request);
 
-    // 클럽장에게 가입 신청 알림
-    const adminUserId = await this.getAdminUserId(groupId);
+    // 가입승인 권한자(OWNER + STAFF) 전원에게 알림
+    const approverIds = await this.getApproverUserIds(groupId);
     const group = await this.getGroupDetail(groupId);
 
     // 신청자 닉네임 조회
@@ -665,15 +699,16 @@ export class GroupsService implements OnModuleInit {
     });
     const nickname = applicant?.user?.nickname ?? '알 수 없는 유저';
 
-    await this.notificationsService.create({
-      userId: adminUserId,
-      type: NotificationType.CLUB_JOIN_REQUEST,
-      title: '새로운 가입 신청',
-      body: `${nickname}님이 ${group.name} 클럽에 가입을 신청했습니다.`,
-      targetId: String(groupId),
-      actorId: userId,
-      actorNickname: nickname,
-    });
+    if (approverIds.length > 0) {
+      await this.notificationsService.createBulk(approverIds, {
+        type: NotificationType.CLUB_JOIN_REQUEST,
+        title: '새로운 가입 신청',
+        body: `${nickname}님이 ${group.name} 클럽에 가입을 신청했습니다.`,
+        targetId: String(groupId),
+        actorId: userId,
+        actorNickname: nickname,
+      });
+    }
 
     return saved;
   }
@@ -682,9 +717,9 @@ export class GroupsService implements OnModuleInit {
    * 가입 신청 목록 조회 (클럽장 전용, pending만)
    */
   async getJoinRequests(groupId: number, userId: string) {
-    // 클럽장 검증은 userId가 있을 때만 (GET은 body가 없을 수 있음)
+    // 운영진 이상 검증은 userId가 있을 때만 (GET은 body가 없을 수 있음)
     if (userId) {
-      await this.assertAdmin(groupId, userId);
+      await this.assertStaffOrAbove(groupId, userId);
     }
 
     const requests = await this.joinRequestRepository.find({
@@ -708,7 +743,7 @@ export class GroupsService implements OnModuleInit {
    */
   async approveJoinRequest(groupId: number, requestId: number, adminUserId: string) {
     if (adminUserId) {
-      await this.assertAdmin(groupId, adminUserId);
+      await this.assertStaffOrAbove(groupId, adminUserId);
     }
 
     const request = await this.joinRequestRepository.findOne({
@@ -756,7 +791,7 @@ export class GroupsService implements OnModuleInit {
    */
   async rejectJoinRequest(groupId: number, requestId: number, adminUserId: string) {
     if (adminUserId) {
-      await this.assertAdmin(groupId, adminUserId);
+      await this.assertStaffOrAbove(groupId, adminUserId);
     }
 
     const request = await this.joinRequestRepository.findOne({
@@ -836,16 +871,19 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 내가 ADMIN인 모든 클럽의 pending 가입 신청 합계.
+   * 내가 운영진(STAFF) 이상인 모든 클럽의 pending 가입 신청 합계.
    *
-   * 하단 네비/헤더 뱃지 표시용. ADMIN이 아닌 일반 멤버는 항상 0.
+   * 하단 네비/헤더 뱃지 표시용. 일반 MEMBER는 항상 0.
    */
   async countPendingJoinRequestsForAdmin(userId: string): Promise<number> {
-    const adminMemberships = await this.groupMemberRepository.find({
-      where: { user_id: userId, role: GroupRole.ADMIN },
+    const staffOrAbove = await this.groupMemberRepository.find({
+      where: [
+        { user_id: userId, role: GroupRole.OWNER },
+        { user_id: userId, role: GroupRole.STAFF },
+      ],
     });
-    if (adminMemberships.length === 0) return 0;
-    const groupIds = adminMemberships.map((m) => m.group_id);
+    if (staffOrAbove.length === 0) return 0;
+    const groupIds = staffOrAbove.map((m) => m.group_id);
     return this.joinRequestRepository.count({
       where: {
         group_id: In(groupIds),
@@ -855,23 +893,23 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 멤버를 ADMIN으로 승격(권한 위임).
+   * 운영진(STAFF) 임명. OWNER 전용.
    *
-   * 호출자는 본인이 해당 클럽의 ADMIN이어야 한다.
-   * 대상이 이미 ADMIN이거나 본인 자신이면 멱등 처리하지 않고 ConflictException 발생.
+   * 대상은 MEMBER여야 한다. 이미 STAFF/OWNER이면 ConflictException.
+   * 기존 POST /promote 라우트와 호환 유지.
    *
    * @throws NotFoundException 클럽이 없음
-   * @throws ForbiddenException 호출자가 ADMIN이 아님
+   * @throws ForbiddenException 호출자가 OWNER가 아님
    * @throws NotFoundException 대상이 해당 클럽 멤버가 아님
-   * @throws ConflictException 대상이 본인이거나 이미 ADMIN
+   * @throws ConflictException 대상이 본인이거나 이미 STAFF 이상
    */
-  async promoteToAdmin(
+  async appointStaff(
     groupId: number,
     currentUserId: string,
     targetUserId: string,
   ): Promise<{ ok: true }> {
     if (currentUserId === targetUserId) {
-      throw new ConflictException('본인은 위임 대상이 될 수 없습니다.');
+      throw new ConflictException('본인은 임명 대상이 될 수 없습니다.');
     }
 
     const group = await this.groupRepository.findOne({ where: { id: groupId } });
@@ -879,12 +917,7 @@ export class GroupsService implements OnModuleInit {
       throw new NotFoundException('클럽을 찾을 수 없습니다.');
     }
 
-    const me = await this.groupMemberRepository.findOne({
-      where: { group_id: groupId, user_id: currentUserId },
-    });
-    if (!me || me.role !== GroupRole.ADMIN) {
-      throw new ForbiddenException('운영자만 권한을 위임할 수 있습니다.');
-    }
+    await this.assertOwner(groupId, currentUserId);
 
     const target = await this.groupMemberRepository.findOne({
       where: { group_id: groupId, user_id: targetUserId },
@@ -892,12 +925,93 @@ export class GroupsService implements OnModuleInit {
     if (!target) {
       throw new NotFoundException('해당 사용자는 이 클럽의 멤버가 아닙니다.');
     }
-    if (target.role === GroupRole.ADMIN) {
-      throw new ConflictException('이미 운영자입니다.');
+    if (target.role === GroupRole.STAFF) {
+      throw new ConflictException('이미 운영진입니다.');
+    }
+    if (target.role === GroupRole.OWNER) {
+      throw new ConflictException('클럽장은 임명 대상이 될 수 없습니다.');
     }
 
-    target.role = GroupRole.ADMIN;
+    target.role = GroupRole.STAFF;
     await this.groupMemberRepository.save(target);
+    return { ok: true };
+  }
+
+  /**
+   * 운영진(STAFF) 해제. OWNER 전용.
+   *
+   * 대상의 role을 STAFF → MEMBER로 변경한다.
+   *
+   * @throws ForbiddenException 호출자가 OWNER가 아님
+   * @throws NotFoundException 대상이 해당 클럽 멤버가 아님
+   * @throws BadRequestException 대상이 STAFF가 아님
+   */
+  async revokeStaff(
+    groupId: number,
+    currentUserId: string,
+    targetUserId: string,
+  ): Promise<{ ok: true }> {
+    if (currentUserId === targetUserId) {
+      throw new ConflictException('본인은 해제 대상이 될 수 없습니다.');
+    }
+
+    await this.assertOwner(groupId, currentUserId);
+
+    const target = await this.groupMemberRepository.findOne({
+      where: { group_id: groupId, user_id: targetUserId },
+    });
+    if (!target) {
+      throw new NotFoundException('해당 사용자는 이 클럽의 멤버가 아닙니다.');
+    }
+    if (target.role !== GroupRole.STAFF) {
+      throw new BadRequestException('운영진만 해제할 수 있습니다.');
+    }
+
+    target.role = GroupRole.MEMBER;
+    await this.groupMemberRepository.save(target);
+    return { ok: true };
+  }
+
+  /**
+   * 클럽장 이양. 현재 OWNER 전용.
+   *
+   * 대상을 OWNER로, 호출자(현재 OWNER)를 STAFF로 변경한다.
+   * 트랜잭션으로 "OWNER 정확히 1명" 불변식을 보장한다.
+   *
+   * @throws ForbiddenException 호출자가 OWNER가 아님
+   * @throws NotFoundException 대상이 해당 클럽 멤버가 아님
+   * @throws ConflictException 대상이 본인
+   */
+  async transferOwnership(
+    groupId: number,
+    currentUserId: string,
+    targetUserId: string,
+  ): Promise<{ ok: true }> {
+    if (currentUserId === targetUserId) {
+      throw new ConflictException('본인에게 이양할 수 없습니다.');
+    }
+
+    await this.assertOwner(groupId, currentUserId);
+
+    const target = await this.groupMemberRepository.findOne({
+      where: { group_id: groupId, user_id: targetUserId },
+    });
+    if (!target) {
+      throw new NotFoundException('해당 사용자는 이 클럽의 멤버가 아닙니다.');
+    }
+
+    const me = await this.groupMemberRepository.findOne({
+      where: { group_id: groupId, user_id: currentUserId },
+    });
+
+    // 트랜잭션으로 원자적 이양
+    await this.groupMemberRepository.manager.transaction(async (manager) => {
+      target.role = GroupRole.OWNER;
+      me!.role = GroupRole.STAFF;
+      await manager.save(GroupMember, target);
+      await manager.save(GroupMember, me!);
+    });
+
     return { ok: true };
   }
 
@@ -905,15 +1019,14 @@ export class GroupsService implements OnModuleInit {
    * 클럽 탈퇴.
    *
    * 정책:
-   * - 일반 MEMBER: 즉시 탈퇴
-   * - 다른 ADMIN이 또 있는 ADMIN: 즉시 탈퇴
-   * - 유일한 ADMIN인데 다른 멤버가 남아 있음 → ConflictException (권한 위임 필요)
-   * - 본인이 클럽의 유일 멤버 → 본인 row 삭제 + 클럽 자체 삭제(CASCADE로 멤버십/조인요청 정리)
+   * - 일반 MEMBER / STAFF: 즉시 탈퇴
+   * - OWNER이면서 다른 멤버가 남아 있음 → ConflictException (클럽장 이양 필요)
+   * - 본인이 클럽의 유일 멤버(=OWNER) → 본인 row 삭제 + 클럽 자체 삭제(CASCADE로 멤버십/조인요청 정리)
    *
    * 클럽 게임 기록(games.group_id) 등은 보존된다.
    *
    * @throws NotFoundException 해당 클럽 멤버가 아님
-   * @throws ConflictException 유일 ADMIN + 다른 멤버 존재
+   * @throws ConflictException OWNER + 다른 멤버 존재 (이양 필요)
    */
   async leaveGroup(
     groupId: number,
@@ -941,16 +1054,11 @@ export class GroupsService implements OnModuleInit {
       return { ok: true, group_deleted: true };
     }
 
-    // ADMIN인데 다른 ADMIN이 없으면 위임 필요 (C3).
-    if (me.role === GroupRole.ADMIN) {
-      const otherAdmins = await this.groupMemberRepository.count({
-        where: { group_id: groupId, role: GroupRole.ADMIN },
-      });
-      if (otherAdmins <= 1) {
-        throw new ConflictException(
-          '마지막 운영자입니다. 다른 멤버에게 운영자 권한을 위임한 후 탈퇴할 수 있습니다.',
-        );
-      }
+    // OWNER는 다른 멤버가 있으면 이양 후 탈퇴해야 한다.
+    if (me.role === GroupRole.OWNER) {
+      throw new ConflictException(
+        '클럽장은 다른 멤버에게 클럽장을 이양한 후 탈퇴할 수 있습니다.',
+      );
     }
 
     await this.groupMemberRepository.delete({
@@ -961,13 +1069,14 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 회원 추방. 운영자(ADMIN)가 다른 일반 멤버를 클럽에서 제거한다.
+   * 회원 추방. 운영진(STAFF) 이상이 수행 가능.
    *
    * 차단 정책:
-   * - 호출자가 ADMIN이 아니면 ForbiddenException
+   * - 호출자가 STAFF 미만이면 ForbiddenException
    * - 자기 자신을 추방하려고 하면 ConflictException (탈퇴 기능을 사용)
    * - 대상이 클럽 멤버가 아니면 NotFoundException
-   * - 대상이 ADMIN이면 추방 불가 (다른 ADMIN끼리는 위임/해제 흐름을 따라야 함)
+   * - 대상의 역할이 호출자와 동급 이상이면 추방 불가
+   *   (STAFF는 MEMBER만 추방 가능, OWNER는 STAFF+MEMBER 추방 가능)
    *
    * 추방 성공 시 대상에게 CLUB_KICKED 알림을 발송한다.
    */
@@ -985,11 +1094,13 @@ export class GroupsService implements OnModuleInit {
       throw new NotFoundException('클럽을 찾을 수 없습니다.');
     }
 
+    // 플랫폼 관리자 바이패스 없이 호출자 멤버십 직접 확인
     const me = await this.groupMemberRepository.findOne({
       where: { group_id: groupId, user_id: actorUserId },
     });
-    if (!me || me.role !== GroupRole.ADMIN) {
-      throw new ForbiddenException('운영자만 회원을 추방할 수 있습니다.');
+    const actorIsPlatformAdmin = isPlatformAdmin(actorUserId);
+    if (!actorIsPlatformAdmin && (!me || GROUP_ROLE_RANK[me.role] < GROUP_ROLE_RANK[GroupRole.STAFF])) {
+      throw new ForbiddenException('운영진 이상만 회원을 추방할 수 있습니다.');
     }
 
     const target = await this.groupMemberRepository.findOne({
@@ -998,9 +1109,11 @@ export class GroupsService implements OnModuleInit {
     if (!target) {
       throw new NotFoundException('해당 사용자는 이 클럽의 멤버가 아닙니다.');
     }
-    if (target.role === GroupRole.ADMIN) {
-      throw new ConflictException(
-        '운영자는 추방할 수 없습니다. 운영자 권한을 위임받거나 본인이 직접 탈퇴하도록 안내해주세요.',
+
+    // 대상이 호출자와 동급 이상이면 추방 불가 (플랫폼 관리자 제외)
+    if (!actorIsPlatformAdmin && me && GROUP_ROLE_RANK[target.role] >= GROUP_ROLE_RANK[me.role]) {
+      throw new ForbiddenException(
+        '동급 이상의 역할은 추방할 수 없습니다.',
       );
     }
 
@@ -1064,7 +1177,7 @@ export class GroupsService implements OnModuleInit {
     authorUserId: string,
     params: { title: string; body: string; pinned?: boolean; link_url?: string | null },
   ) {
-    await this.assertAdmin(groupId, authorUserId);
+    await this.assertStaffOrAbove(groupId, authorUserId);
     const title = params.title?.trim();
     const body = params.body?.trim();
     if (!title || !body) {
@@ -1114,7 +1227,7 @@ export class GroupsService implements OnModuleInit {
     actorUserId: string,
     patch: { title?: string; body?: string; pinned?: boolean; link_url?: string | null },
   ) {
-    await this.assertAdmin(groupId, actorUserId);
+    await this.assertStaffOrAbove(groupId, actorUserId);
     const row = await this.announcementRepository.findOne({
       where: { id: announcementId, group_id: groupId },
     });
@@ -1144,7 +1257,7 @@ export class GroupsService implements OnModuleInit {
     announcementId: number,
     actorUserId: string,
   ): Promise<{ ok: true }> {
-    await this.assertAdmin(groupId, actorUserId);
+    await this.assertStaffOrAbove(groupId, actorUserId);
     const result = await this.announcementRepository.delete({
       id: announcementId,
       group_id: groupId,

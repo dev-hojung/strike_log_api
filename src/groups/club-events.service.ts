@@ -2,19 +2,20 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
-  ForbiddenException,
+  Inject,
+  forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { ClubEvent, ClubEventStatus, LaneMode } from './entities/club-event.entity';
 import { ClubEventParticipant } from './entities/club-event-participant.entity';
-import { GroupMember, GroupRole } from './entities/group-member.entity';
+import { GroupMember } from './entities/group-member.entity';
 import { Game } from '../games/entities/game.entity';
 import { CreateClubEventDto } from './dto/create-club-event.dto';
 import { UpdateClubEventDto } from './dto/update-club-event.dto';
 import { AssignLanesDto } from './dto/assign-lanes.dto';
 import { AddParticipantsDto } from './dto/add-participants.dto';
-import { isPlatformAdmin } from '../common/admin';
+import { GroupsService } from './groups.service';
 
 @Injectable()
 export class ClubEventsService {
@@ -27,19 +28,15 @@ export class ClubEventsService {
     private readonly memberRepository: Repository<GroupMember>,
     @InjectRepository(Game)
     private readonly gameRepository: Repository<Game>,
+    @Inject(forwardRef(() => GroupsService))
+    private readonly groupsService: GroupsService,
   ) {}
 
   // ── 권한 헬퍼 ────────────────────────────────────────────
 
-  /** 호출자가 해당 클럽의 ADMIN인지 검증. 아니면 403. */
-  private async assertAdmin(groupId: number, userId: string): Promise<void> {
-    if (isPlatformAdmin(userId)) return;
-    const membership = await this.memberRepository.findOne({
-      where: { group_id: groupId, role: GroupRole.ADMIN },
-    });
-    if (!membership || membership.user_id !== userId) {
-      throw new ForbiddenException('클럽 운영자만 수행할 수 있는 작업입니다.');
-    }
+  /** 호출자가 운영진(STAFF) 이상인지 검증. GroupsService에 위임. */
+  private async assertStaffOrAbove(groupId: number, userId: string): Promise<void> {
+    await this.groupsService.assertStaffOrAbove(groupId, userId);
   }
 
   /** 정기전이 해당 클럽 소속인지 확인하고 반환. */
@@ -62,7 +59,7 @@ export class ClubEventsService {
     creatorId: string,
     dto: CreateClubEventDto,
   ): Promise<ClubEvent> {
-    await this.assertAdmin(groupId, creatorId);
+    await this.assertStaffOrAbove(groupId, creatorId);
 
     const event = this.eventRepository.create({
       group_id: groupId,
@@ -137,7 +134,7 @@ export class ClubEventsService {
     actorId: string,
     dto: UpdateClubEventDto,
   ): Promise<ClubEvent> {
-    await this.assertAdmin(groupId, actorId);
+    await this.assertStaffOrAbove(groupId, actorId);
     const event = await this.getEventOfGroup(eventId, groupId);
 
     if (dto.name !== undefined) event.name = dto.name.trim();
@@ -163,7 +160,7 @@ export class ClubEventsService {
    * (스냅샷 저장 컬럼은 현재 엔티티에 없으므로 집계 결과를 응답에 포함하는 것으로 대신한다)
    */
   async completeEvent(eventId: number, groupId: number, actorId: string) {
-    await this.assertAdmin(groupId, actorId);
+    await this.assertStaffOrAbove(groupId, actorId);
     const event = await this.getEventOfGroup(eventId, groupId);
 
     if (event.status === ClubEventStatus.COMPLETED) {
@@ -232,7 +229,7 @@ export class ClubEventsService {
     actorId: string,
     dto: AddParticipantsDto,
   ) {
-    await this.assertAdmin(groupId, actorId);
+    await this.assertStaffOrAbove(groupId, actorId);
     await this.getEventOfGroup(eventId, groupId); // 404 체크
     await this._addParticipants(eventId, groupId, dto.userIds);
     return this.getEvent(eventId, groupId);
@@ -247,7 +244,7 @@ export class ClubEventsService {
     actorId: string,
     targetUserId: string,
   ): Promise<{ ok: true }> {
-    await this.assertAdmin(groupId, actorId);
+    await this.assertStaffOrAbove(groupId, actorId);
     await this.getEventOfGroup(eventId, groupId);
 
     const result = await this.participantRepository.delete({
@@ -278,7 +275,7 @@ export class ClubEventsService {
     actorId: string,
     dto: AssignLanesDto,
   ) {
-    await this.assertAdmin(groupId, actorId);
+    await this.assertStaffOrAbove(groupId, actorId);
     const event = await this.getEventOfGroup(eventId, groupId);
 
     const participants = await this.participantRepository.find({

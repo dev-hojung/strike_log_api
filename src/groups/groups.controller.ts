@@ -294,19 +294,59 @@ export class GroupsController {
   }
 
   @ApiOperation({
-    summary: '클럽 멤버를 운영자(ADMIN)로 승격',
+    summary: '운영진(STAFF) 임명 (클럽장 전용)',
     description:
-      '호출자는 해당 클럽의 ADMIN이어야 한다. 대상이 본인이거나 이미 ADMIN이면 409.',
+      '호출자는 해당 클럽의 OWNER여야 한다. 대상이 본인이거나 이미 STAFF 이상이면 409.',
   })
   @ApiParam({ name: 'id', description: '클럽 ID', example: '1' })
-  @ApiParam({ name: 'userId', description: '승격 대상 사용자 UUID' })
+  @ApiParam({ name: 'userId', description: '임명 대상 사용자 UUID' })
   @Post(':id/members/:userId/promote')
-  promoteMember(
+  appointStaff(
     @Param('id') id: string,
     @Param('userId') targetUserId: string,
     @CurrentUser('id') currentUserId: string,
   ) {
-    return this.groupsService.promoteToAdmin(+id, currentUserId, targetUserId);
+    return this.groupsService.appointStaff(+id, currentUserId, targetUserId);
+  }
+
+  @ApiOperation({
+    summary: '운영진(STAFF) 해제 (클럽장 전용)',
+    description:
+      '호출자는 해당 클럽의 OWNER여야 한다. 대상이 STAFF가 아니면 400.',
+  })
+  @ApiParam({ name: 'id', description: '클럽 ID', example: '1' })
+  @ApiParam({ name: 'userId', description: '해제 대상 사용자 UUID' })
+  @Delete(':id/members/:userId/staff')
+  revokeStaff(
+    @Param('id') id: string,
+    @Param('userId') targetUserId: string,
+    @CurrentUser('id') currentUserId: string,
+  ) {
+    return this.groupsService.revokeStaff(+id, currentUserId, targetUserId);
+  }
+
+  @ApiOperation({
+    summary: '클럽장 이양 (클럽장 전용)',
+    description:
+      '현재 OWNER만 호출 가능. 대상을 OWNER로, 본인을 STAFF로 변경. 트랜잭션으로 원자적 이양.',
+  })
+  @ApiParam({ name: 'id', description: '클럽 ID', example: '1' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['targetUserId'],
+      properties: {
+        targetUserId: { type: 'string', description: '이양 대상 사용자 UUID' },
+      },
+    },
+  })
+  @Post(':id/transfer-ownership')
+  transferOwnership(
+    @Param('id') id: string,
+    @CurrentUser('id') currentUserId: string,
+    @Body() body: { targetUserId: string },
+  ) {
+    return this.groupsService.transferOwnership(+id, currentUserId, body.targetUserId);
   }
 
   @ApiOperation({

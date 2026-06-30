@@ -1,19 +1,28 @@
 import { Controller, Get, Post, Patch, Delete, Body, Param, Query, GoneException, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiParam, ApiBody, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
 import { GroupsService } from './groups.service';
+import { ClubEventsService } from './club-events.service';
 import {
   CreationRequestStatus,
   CreationRejectReason,
 } from './entities/group-creation-request.entity';
+import { ClubEventStatus } from './entities/club-event.entity';
 import { isPlatformAdmin } from '../common/admin';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClubAccessGuard } from '../auth/club-access.guard';
+import { CreateClubEventDto } from './dto/create-club-event.dto';
+import { UpdateClubEventDto } from './dto/update-club-event.dto';
+import { AssignLanesDto } from './dto/assign-lanes.dto';
+import { AddParticipantsDto } from './dto/add-participants.dto';
 
 @ApiTags('groups')
 @ApiBearerAuth('access-token')
 @Controller('groups')
 export class GroupsController {
-  constructor(private readonly groupsService: GroupsService) {}
+  constructor(
+    private readonly groupsService: GroupsService,
+    private readonly clubEventsService: ClubEventsService,
+  ) {}
 
   /**
    * 새로운 클럽을 생성합니다. (플랫폼 관리자 전용 — 일반 유저는 creation-requests 사용)
@@ -345,7 +354,7 @@ export class GroupsController {
 
   @ApiOperation({
     summary: '클럽 공지 작성',
-    description: '운영자만. 작성 후 멤버 전원에게 CLUB_ANNOUNCEMENT 알림 발송.',
+    description: '운영자만. 작성 후 멤버 전원에게 CLUB_ANNOUNCEMENT 알림 발송. link_url 포함 가능.',
   })
   @ApiParam({ name: 'id', description: '클럽 ID' })
   @UseGuards(ClubAccessGuard)
@@ -353,12 +362,12 @@ export class GroupsController {
   createAnnouncement(
     @Param('id') id: string,
     @CurrentUser('id') currentUserId: string,
-    @Body() body: { title: string; body: string; pinned?: boolean },
+    @Body() body: { title: string; body: string; pinned?: boolean; link_url?: string | null },
   ) {
     return this.groupsService.createAnnouncement(+id, currentUserId, body);
   }
 
-  @ApiOperation({ summary: '클럽 공지 수정', description: '운영자만.' })
+  @ApiOperation({ summary: '클럽 공지 수정', description: '운영자만. link_url 포함 가능.' })
   @ApiParam({ name: 'id', description: '클럽 ID' })
   @ApiParam({ name: 'aid', description: '공지 ID' })
   @UseGuards(ClubAccessGuard)
@@ -367,7 +376,7 @@ export class GroupsController {
     @Param('id') id: string,
     @Param('aid') aid: string,
     @CurrentUser('id') currentUserId: string,
-    @Body() body: { title?: string; body?: string; pinned?: boolean },
+    @Body() body: { title?: string; body?: string; pinned?: boolean; link_url?: string | null },
   ) {
     return this.groupsService.updateAnnouncement(+id, +aid, currentUserId, body);
   }
@@ -383,5 +392,125 @@ export class GroupsController {
     @CurrentUser('id') currentUserId: string,
   ) {
     return this.groupsService.deleteAnnouncement(+id, +aid, currentUserId);
+  }
+
+  // ─── 정기전/모임 ──────────────────────────────────────────
+
+  @ApiOperation({ summary: '정기전 생성 (운영자 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Post(':id/events')
+  createEvent(
+    @Param('id') id: string,
+    @CurrentUser('id') currentUserId: string,
+    @Body() dto: CreateClubEventDto,
+  ) {
+    return this.clubEventsService.createEvent(+id, currentUserId, dto);
+  }
+
+  @ApiOperation({ summary: '정기전 목록 조회' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiQuery({ name: 'status', required: false, enum: ClubEventStatus })
+  @UseGuards(ClubAccessGuard)
+  @Get(':id/events')
+  listEvents(
+    @Param('id') id: string,
+    @Query('status') status?: ClubEventStatus,
+  ) {
+    return this.clubEventsService.listEvents(+id, status);
+  }
+
+  @ApiOperation({ summary: '정기전 상세 조회 (참가자·레인·팀 포함)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Get(':id/events/:eid')
+  getEvent(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+  ) {
+    return this.clubEventsService.getEvent(+eid, +id);
+  }
+
+  @ApiOperation({ summary: '정기전 수정 (운영자 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Patch(':id/events/:eid')
+  updateEvent(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+    @Body() dto: UpdateClubEventDto,
+  ) {
+    return this.clubEventsService.updateEvent(+eid, +id, currentUserId, dto);
+  }
+
+  @ApiOperation({ summary: '정기전 완료 처리 (운영자 전용) — 순위·평균 스냅샷 반환' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Post(':id/events/:eid/complete')
+  completeEvent(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+  ) {
+    return this.clubEventsService.completeEvent(+eid, +id, currentUserId);
+  }
+
+  @ApiOperation({ summary: '참가자 추가 (운영자 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Post(':id/events/:eid/participants')
+  addParticipants(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+    @Body() dto: AddParticipantsDto,
+  ) {
+    return this.clubEventsService.addParticipants(+eid, +id, currentUserId, dto);
+  }
+
+  @ApiOperation({ summary: '참가자 제거 (운영자 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @ApiParam({ name: 'uid', description: '제거할 user_id' })
+  @UseGuards(ClubAccessGuard)
+  @Delete(':id/events/:eid/participants/:uid')
+  removeParticipant(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @Param('uid') uid: string,
+    @CurrentUser('id') currentUserId: string,
+  ) {
+    return this.clubEventsService.removeParticipant(+eid, +id, currentUserId, uid);
+  }
+
+  @ApiOperation({ summary: '레인/팀 배치 (운영자 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Post(':id/events/:eid/assign-lanes')
+  assignLanes(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+    @Body() dto: AssignLanesDto,
+  ) {
+    return this.clubEventsService.assignLanes(+eid, +id, currentUserId, dto);
+  }
+
+  @ApiOperation({ summary: '정기전 결과 집계 (참가자/팀 순위·평균)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Get(':id/events/:eid/result')
+  getEventResult(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+  ) {
+    return this.clubEventsService.getEventResult(+eid, +id);
   }
 }

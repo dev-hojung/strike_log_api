@@ -46,6 +46,10 @@ export class GroupAnnouncement {
   @Column({ type: 'boolean', default: false })
   pinned: boolean;
 
+  /** 외부 링크 URL (오픈채팅, 일정 등). 없으면 null. */
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  link_url: string | null;
+
   @CreateDateColumn()
   created_at: Date;
 

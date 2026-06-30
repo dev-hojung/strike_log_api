@@ -8,6 +8,8 @@
 - 클럽 가입 신청 → 클럽장 승인 플로우
 - 클럽 리더보드 (평균 점수 기반 순위)
 - 체험판 자동 관리 및 만료 알림 스케줄러
+- **정기전/모임** 생성·참가자·레인배치·결과집계 (Phase 1 신규)
+- **클럽 공지 링크** 필드 확장 (Phase 1 신규)
 
 ## 엔티티
 
@@ -17,6 +19,17 @@
 | `GroupMember` | 클럽-사용자 관계 (역할: ADMIN/MEMBER, 가입 일시) |
 | `GroupJoinRequest` | 클럽 가입 신청 (상태: pending/approved/rejected) |
 | `GroupCreationRequest` | 클럽 생성 신청 (상태: pending/approved/rejected/cancelled, 반려 사유 기록) |
+| `GroupAnnouncement` | 클럽 공지사항 (제목·본문·핀·작성자·**link_url** — Phase 1 추가) |
+| `ClubEvent` | 정기전/모임 헤더 (이름·날짜·상태·배치방식·목표게임수·생성자) — **Phase 1 신규** |
+| `ClubEventParticipant` | 정기전 참가자 (복합 PK event_id+user_id, 레인·팀·핸디캡) — **Phase 1 신규** |
+
+### ClubEvent 상태 (ClubEventStatus)
+`scheduled` → `in_progress` → `completed` / `cancelled`
+
+### 레인 배치 방식 (LaneMode)
+- `random`: 셔플 후 레인당 라운드로빈
+- `balanced`: 평균 내림차순 → 스네이크 드래프트 (레인 평균 합 균형)
+- `team`: 평균 내림차순 → 스네이크 팀 분배, `team_no` 기록
 
 ## DTO
 
@@ -25,6 +38,10 @@
 | `CreateGroupDto` | 클럽 생성 (현재 비어있음, 요청 본문은 인라인 정의) |
 | `UpdateGroupDto` | 클럽 수정 (미사용) |
 | `CreateJoinRequestDto` | 가입 신청 생성 (user_id, 선택적 message) |
+| `CreateClubEventDto` | 정기전 생성 (name, event_date, game_target?, participantUserIds?) |
+| `UpdateClubEventDto` | 정기전 수정 (name?, event_date?, status?, game_target?) |
+| `AssignLanesDto` | 레인/팀 배치 (mode, laneCount) |
+| `AddParticipantsDto` | 참가자 추가 (userIds[]) |
 
 ## 컨트롤러 엔드포인트
 
@@ -69,99 +86,77 @@
 | `DELETE` | `/groups/:id/leave` | 클럽 탈퇴 (유일 ADMIN+다른 멤버 있으면 409) |
 | `GET` | `/groups/me/pending-join-requests-count` | 내가 운영자인 클럽들의 pending 가입 신청 합계 (뱃지용) |
 
+### 클럽 공지사항
+
+| HTTP | 경로 | 설명 |
+|------|------|------|
+| `GET` | `/groups/:id/announcements` | 공지 목록 (멤버 전용) |
+| `POST` | `/groups/:id/announcements` | 공지 작성 (운영자, link_url 포함 가능) |
+| `PATCH` | `/groups/:id/announcements/:aid` | 공지 수정 (운영자, link_url 포함 가능) |
+| `DELETE` | `/groups/:id/announcements/:aid` | 공지 삭제 (운영자) |
+
+### 정기전/모임 (Phase 1 신규)
+
+| HTTP | 경로 | 권한 | 설명 |
+|------|------|------|------|
+| `POST` | `/groups/:id/events` | ADMIN | 정기전 생성 |
+| `GET` | `/groups/:id/events?status=` | 멤버 | 정기전 목록 (상태 필터) |
+| `GET` | `/groups/:id/events/:eid` | 멤버 | 정기전 상세 (참가자·레인·팀) |
+| `PATCH` | `/groups/:id/events/:eid` | ADMIN | 정기전 수정 |
+| `POST` | `/groups/:id/events/:eid/complete` | ADMIN | 정기전 완료 처리 + 결과 반환 |
+| `POST` | `/groups/:id/events/:eid/participants` | ADMIN | 참가자 추가 |
+| `DELETE` | `/groups/:id/events/:eid/participants/:uid` | ADMIN | 참가자 제거 |
+| `POST` | `/groups/:id/events/:eid/assign-lanes` | ADMIN | 레인/팀 배치 |
+| `GET` | `/groups/:id/events/:eid/result` | 멤버 | 결과 집계 (참가자/팀 순위·평균) |
+
 ## 서비스 책임
 
-**GroupsService** (`src/groups/groups.service.ts`):
+### GroupsService (`src/groups/groups.service.ts`)
 
-- **클럽 생성 신청**
-  - 신청 생성 → 플랫폼 관리자들에게 푸시 알림
-  - 중복 신청 차단 (PENDING 상태 기존 신청 있으면 거절)
+(기존과 동일 — 공지 create/update에 `link_url` 필드 추가)
 
-- **관리자 승인/반려**
-  - 승인 시 새로운 Group 레코드 생성 + 신청자를 ADMIN 권한으로 자동 가입 + 신청자에게 알림
-  - 반려 시 반려 사유(부적절한 이름, 중복, 정보 불완전, 기타) 기록
+### ClubEventsService (`src/groups/club-events.service.ts`) — Phase 1 신규
 
-- **클럽 생성 정책**
-  - 플랫폼 관리자 생성: 즉시 `active` 상태
-  - 일반 사용자 생성: `trial` 상태, 7일 체험판 자동 설정
+- **정기전 CRUD**: createEvent, listEvents, getEvent, updateEvent, completeEvent
+- **참가자 관리**: addParticipants, removeParticipant
+- **레인/팀 배치**: assignLanes (random/balanced/team 3종 알고리즘)
+  - 평균 없는 신규 멤버는 클럽 평균으로 폴백
+  - balanced/team: 스네이크 드래프트로 레인·팀 평균 합 균형화
+- **결과 집계**: getEventResult — `games.event_id` 기반 참가자별·팀별 합계/평균/순위
 
-- **체험판 만료 관리**
-  - 서비스 부팅 시 기존 TRIAL 클럽의 만료 일정 역산 및 상태 보정
-  - 읽기 경로에서 만료 여부를 확인해 필요 시 `expired` 상태로 전환 (지연 일관성)
+### TrialReminderService
 
-- **클럽 리더보드**
-  - 멤버 전원의 누적 평균/최고 점수/경기 수 집계
-  - 평균 점수 내림차순 정렬
-  - 경기가 있는 멤버 우선, 동률 시 최고 점수로 구분
-  - 요청자는 자신의 순위(`myRank`) 포함하여 조회
+(변경 없음 — 기존 체험판 만료 알림 스케줄러)
 
-- **가입 신청 승인제**
-  - 가입 신청 생성 시 클럽장에게 알림
-  - 승인 시 GroupMember 레코드 생성 + 신청자에게 알림
-  - 거절 시 신청자에게 알림
+## 마이그레이션 (Phase 1)
 
-- **멤버 조회**
-  - 멤버 목록 (역할/가입일 정렬)
-  - 멤버 목록 + 각 멤버의 평균 점수
+| 파일 | 내용 |
+|------|------|
+| `1798000000000-CreateClubEvents.ts` | `club_events` + `club_event_participants` 테이블 신규 생성 |
+| `1799000000000-AddEventIdToGames.ts` | `games.event_id INT NULL` + 인덱스 추가 |
+| `1800000000000-AddLinkUrlToAnnouncements.ts` | `group_announcements.link_url VARCHAR(500) NULL` 추가 |
 
-## TrialReminderService
-
-**역할**: 클럽 체험판 만료 예정 알림을 자동으로 발송하는 스케줄러 (`src/groups/trial-reminder.service.ts`)
-
-- **실행 주기**: 매일 오전 9시 (서버 타임존)
-
-- **알림 타이밍**
-  - D-3 (만료 3일 전): "체험판 만료 임박" 알림
-  - D-1 (만료 1일 전): "체험판이 내일 만료됩니다" 알림
-  - D-0 (만료 당일): "체험판 만료" 알림 + Group의 subscription_status를 EXPIRED로 전환
-
-- **중복 발송 방지**
-  - Group 엔티티의 `reminder_d3_sent`, `reminder_d1_sent`, `reminder_expired_sent` 플래그 사용
-  - 각 알림은 1회만 발송
-
-- **대상**: 클럽 ADMIN(클럽장)에게만 알림 발송
+> `migrationsRun: true` 설정으로 서버 기동 시 자동 적용됨. **배포 전 DB 백업 필수.**
 
 ## 권한 검증
 
-### 클럽 생성 신청 (Creation Request)
-- **일반 사용자**: `POST /groups/creation-requests` 사용 (신청 생성)
-- **플랫폼 관리자**: 
-  - `POST /groups` (직접 생성 가능)
-  - `GET /groups/creation-requests` (관리자 목록 조회)
-  - `POST /groups/creation-requests/:id/approve` (승인)
-  - `POST /groups/creation-requests/:id/reject` (반려)
+### 정기전 (ClubEvents)
+- **생성·수정·완료·참가자 추가/제거·레인배치**: `GroupRole.ADMIN` 전용 (ClubEventsService 내부 assertAdmin)
+- **조회·결과**: `ClubAccessGuard` (구독 유효 멤버) — 정기전 생성과 동일 구독 게이트 적용
 
-### 클럽 가입 신청 (Join Request)
-- **모든 사용자**: `POST /groups/:id/join-requests` (가입 신청)
-- **클럽장 (ADMIN)**: 
-  - `GET /groups/:id/join-requests` (신청 목록 조회 — assertAdmin 검증)
-  - `POST /groups/:id/join-requests/:requestId/approve` (승인 — assertAdmin 검증)
-  - `POST /groups/:id/join-requests/:requestId/reject` (거절 — assertAdmin 검증)
-
-### 리더보드 조회
-- **클럽 멤버** 또는 **플랫폼 관리자**: `GET /groups/:id/leaderboard` 접근 가능
-- 클럽 멤버가 아닌 일반 사용자는 ForbiddenException (403) 반환
+### 공지사항
+- **작성·수정·삭제**: `GroupRole.ADMIN`
+- **조회**: 클럽 멤버 (`ClubAccessGuard`)
 
 ### 인증
-- 모든 엔드포인트는 Bearer 토큰 필수 (`@ApiBearerAuth('access-token')`)
-- `@CurrentUser('id')` 데코레이터로 요청자 ID 추출 및 권한 검증
+- 모든 엔드포인트는 Bearer 토큰 필수
+- `@CurrentUser('id')` 데코레이터로 요청자 ID 추출
 
-## 중요 동작 정리
+## D1 게임 event_id 태깅 (TODO)
 
-1. **클럽 생성 플로우** (일반 사용자)
-   - 신청 → 관리자 심사 → 승인 시 클럽 생성 + 신청자 자동 ADMIN 가입
-
-2. **클럽 가입 플로우**
-   - 가입 신청 → 클럽장 심사 → 승인 시 멤버 추가 (MEMBER 역할)
-
-3. **체험판 자동 관리**
-   - 생성 시: 일반 사용자 → TRIAL (7일), 관리자 → ACTIVE
-   - 매일 9시: 만료 일정 알림 (D-3, D-1, D-0)
-   - 읽기 시: 만료 여부 확인 후 자동으로 EXPIRED 상태 전환
-
-4. **리더보드 집계**
-   - 해당 클럽 멤버 전원의 게임 기록을 조회해 메모리에서 집계
-   - N+1 쿼리 방지 위해 모든 게임을 한 번에 조회
+정기전에서 클럽게임을 시작할 때 소켓 방 생성(`game-rooms`) 경로에 `event_id` 를 전달하고
+게임 저장 시 `games.event_id` 에 기록하는 부분은 **프론트엔드 연동 시 구현** 예정.
+현재는 `games.event_id` 컬럼만 추가됨(nullable). 결과 집계(`getEventResult`)는 이 컬럼을 기준으로 동작한다.
 
 ---
 

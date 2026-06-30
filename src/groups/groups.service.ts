@@ -1044,6 +1044,7 @@ export class GroupsService implements OnModuleInit {
       title: a.title,
       body: a.body,
       pinned: a.pinned,
+      link_url: a.link_url ?? null,
       created_at: a.created_at,
       updated_at: a.updated_at,
       author: {
@@ -1061,7 +1062,7 @@ export class GroupsService implements OnModuleInit {
   async createAnnouncement(
     groupId: number,
     authorUserId: string,
-    params: { title: string; body: string; pinned?: boolean },
+    params: { title: string; body: string; pinned?: boolean; link_url?: string | null },
   ) {
     await this.assertAdmin(groupId, authorUserId);
     const title = params.title?.trim();
@@ -1076,6 +1077,7 @@ export class GroupsService implements OnModuleInit {
       title,
       body,
       pinned: params.pinned ?? false,
+      link_url: params.link_url ?? null,
     });
     const saved = await this.announcementRepository.save(entity);
 
@@ -1110,7 +1112,7 @@ export class GroupsService implements OnModuleInit {
     groupId: number,
     announcementId: number,
     actorUserId: string,
-    patch: { title?: string; body?: string; pinned?: boolean },
+    patch: { title?: string; body?: string; pinned?: boolean; link_url?: string | null },
   ) {
     await this.assertAdmin(groupId, actorUserId);
     const row = await this.announcementRepository.findOne({
@@ -1129,6 +1131,7 @@ export class GroupsService implements OnModuleInit {
       row.body = b;
     }
     if (patch.pinned !== undefined) row.pinned = patch.pinned;
+    if (patch.link_url !== undefined) row.link_url = patch.link_url ?? null;
 
     return this.announcementRepository.save(row);
   }

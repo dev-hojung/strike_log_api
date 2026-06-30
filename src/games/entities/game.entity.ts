@@ -7,6 +7,7 @@ import {
   ManyToOne,
   JoinColumn,
   OneToMany,
+  Index,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 import type { Frame } from './frame.entity';
@@ -111,6 +112,13 @@ export class Game {
    */
   @Column({ type: 'int', nullable: true })
   series_index: number | null;
+
+  /**
+   * 정기전 ID. 정기전에서 시작한 클럽게임에만 채워진다. 개인/일반 클럽게임은 null.
+   */
+  @Index()
+  @Column({ type: 'int', nullable: true })
+  event_id: number | null;
 
   @CreateDateColumn()
   created_at: Date;

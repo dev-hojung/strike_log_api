@@ -115,6 +115,7 @@ export class GamesService {
       ended_at?: string | null;
       series_id?: number | null;
       series_index?: number | null;
+      event_id?: number | null;
     },
   ) {
     // 클럽 게임이면 체험판 만료 여부 확인: 유저가 속한 클럽 중 하나라도
@@ -137,6 +138,7 @@ export class GamesService {
       ended_at: createData.ended_at ? new Date(createData.ended_at) : null,
       series_id: createData.series_id ?? null,
       series_index: createData.series_index ?? null,
+      event_id: createData.event_id ?? null,
     });
     const saved = await this.gameRepository.save(game);
 

@@ -52,8 +52,8 @@ export class ClubEvent {
   @Column({ length: 100 })
   name: string;
 
-  /** 개최 날짜 */
-  @Column({ type: 'date' })
+  /** 개최 일시 (나이브 로컬 datetime, TZ 변환 없음) */
+  @Column({ type: 'datetime' })
   event_date: string;
 
   /** 진행 상태 */

@@ -499,6 +499,32 @@ export class GroupsController {
     return this.clubEventsService.completeEvent(+eid, +id, currentUserId);
   }
 
+  @ApiOperation({ summary: '본인 참석 신청 (클럽 멤버 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Post(':id/events/:eid/attend')
+  attendEvent(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+  ) {
+    return this.clubEventsService.attendEvent(+eid, +id, currentUserId);
+  }
+
+  @ApiOperation({ summary: '본인 참석 취소 (클럽 멤버 전용)' })
+  @ApiParam({ name: 'id', description: '클럽 ID' })
+  @ApiParam({ name: 'eid', description: '정기전 ID' })
+  @UseGuards(ClubAccessGuard)
+  @Delete(':id/events/:eid/attend')
+  unattendEvent(
+    @Param('id') id: string,
+    @Param('eid') eid: string,
+    @CurrentUser('id') currentUserId: string,
+  ) {
+    return this.clubEventsService.unattendEvent(+eid, +id, currentUserId);
+  }
+
   @ApiOperation({ summary: '참가자 추가 (운영자 전용)' })
   @ApiParam({ name: 'id', description: '클럽 ID' })
   @ApiParam({ name: 'eid', description: '정기전 ID' })

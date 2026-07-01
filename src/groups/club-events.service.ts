@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Inject,
   forwardRef,
 } from '@nestjs/common';
@@ -175,6 +176,69 @@ export class ClubEventsService {
   }
 
   // ── 참가자 관리 ──────────────────────────────────────────
+
+  /**
+   * 멤버 본인 참석 신청 (self-RSVP). 클럽 멤버이면 누구나 호출 가능.
+   * 이미 참가 중이면 idempotent하게 성공.
+   */
+  async attendEvent(
+    eventId: number,
+    groupId: number,
+    userId: string,
+  ): Promise<{ ok: true }> {
+    // 클럽 멤버 검증
+    const member = await this.memberRepository.findOne({
+      where: { group_id: groupId, user_id: userId },
+    });
+    if (!member) {
+      throw new ForbiddenException('클럽 멤버만 참석 신청할 수 있습니다.');
+    }
+
+    await this.getEventOfGroup(eventId, groupId); // 404 체크
+
+    // 이미 참가 중이면 idempotent하게 성공
+    const existing = await this.participantRepository.findOne({
+      where: { event_id: eventId, user_id: userId },
+    });
+    if (!existing) {
+      const row = this.participantRepository.create({
+        event_id: eventId,
+        user_id: userId,
+        lane_no: null,
+        team_no: null,
+        handicap: 0,
+      });
+      await this.participantRepository.save(row);
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * 멤버 본인 참석 취소 (self-RSVP). 클럽 멤버이면 누구나 호출 가능.
+   */
+  async unattendEvent(
+    eventId: number,
+    groupId: number,
+    userId: string,
+  ): Promise<{ ok: true }> {
+    // 클럽 멤버 검증
+    const member = await this.memberRepository.findOne({
+      where: { group_id: groupId, user_id: userId },
+    });
+    if (!member) {
+      throw new ForbiddenException('클럽 멤버만 참석 취소할 수 있습니다.');
+    }
+
+    await this.getEventOfGroup(eventId, groupId); // 404 체크
+
+    await this.participantRepository.delete({
+      event_id: eventId,
+      user_id: userId,
+    });
+
+    return { ok: true };
+  }
 
   /**
    * 내부 참가자 추가 헬퍼. groupId 내 멤버인지 검증 후 삽입.

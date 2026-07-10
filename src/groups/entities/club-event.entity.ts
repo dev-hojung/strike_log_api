@@ -76,6 +76,13 @@ export class ClubEvent {
   @Column({ type: 'uuid' })
   created_by: string;
 
+  /**
+   * 사전 알림(정기전 시작 임박) 발송 여부. cron에서 중복 발송 방지.
+   * 참가자 전원에게 1회 발송 후 true로 마킹.
+   */
+  @Column({ type: 'boolean', default: false })
+  reminder_sent: boolean;
+
   /** 참가자 목록 */
   @OneToMany('ClubEventParticipant', 'event', { cascade: true })
   participants: ClubEventParticipant[];

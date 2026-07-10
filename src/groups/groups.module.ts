@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { GroupsService } from './groups.service';
 import { GroupsController } from './groups.controller';
 import { TrialReminderService } from './trial-reminder.service';
+import { ClubEventReminderService } from './club-event-reminder.service';
 import { ClubEventsService } from './club-events.service';
 import { Group } from './entities/group.entity';
 import { GroupMember } from './entities/group-member.entity';
@@ -34,7 +35,13 @@ import { ClubAccessGuard } from '../auth/club-access.guard';
     forwardRef(() => UsersModule),
   ],
   controllers: [GroupsController],
-  providers: [GroupsService, TrialReminderService, ClubEventsService, ClubAccessGuard],
+  providers: [
+    GroupsService,
+    TrialReminderService,
+    ClubEventReminderService,
+    ClubEventsService,
+    ClubAccessGuard,
+  ],
   exports: [GroupsService],
 })
 export class GroupsModule {}

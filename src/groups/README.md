@@ -178,6 +178,14 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 
 체험판 만료 알림 스케줄러. 알림 수신자: OWNER.
 
+### ClubEventReminderService (`club-event-reminder.service.ts`)
+
+정기전 사전 알림 스케줄러. **10분마다**(`@Cron('0 */10 * * * *')`) 실행.
+- `scheduled` + `reminder_sent=false` 이면서 시작이 임박한(기본 **60분 전**, 과거 grace 120분) 정기전을 스캔.
+- 해당 정기전 **참가자(RSVP 확정자) 전원**에게 `CLUB_EVENT_REMINDER` 알림 1회 발송 후 `reminder_sent=true` 마킹(중복 방지).
+- 푸시 `targetId = "groupId:eventId"` → 앱에서 파싱해 정기전 상세(순위표)로 딥링크.
+- TZ: `event_date`(나이브 로컬)를 서버 로컬 시각과 비교. 크론 10분 주기 여유로 경계 오차 흡수.
+
 ## 마이그레이션
 
 | 파일 | 내용 |
@@ -186,6 +194,8 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `1799000000000-AddEventIdToGames.ts` | `games.event_id INT NULL` + 인덱스 추가 |
 | `1800000000000-AddLinkUrlToAnnouncements.ts` | `group_announcements.link_url VARCHAR(500) NULL` 추가 |
 | `1801000000000-SplitGroupRoles.ts` | enum ADMIN/MEMBER → OWNER/STAFF/MEMBER 전환 + 데이터 변환 |
+| `1802000000000-ClubEventDateToDatetime.ts` | `club_events.event_date` DATE → DATETIME 확장 |
+| `1803000000000-AddClubEventReminder.ts` | `club_events.reminder_sent` 추가 + `notifications.type` enum에 `club_event_reminder` 확장 |
 
 > `migrationsRun: true` 설정으로 서버 기동 시 자동 적용됨. **배포 전 DB 백업 필수.**
 

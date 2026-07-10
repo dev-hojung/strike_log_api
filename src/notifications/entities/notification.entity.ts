@@ -27,6 +27,7 @@ export enum NotificationType {
   CLUB_KICKED = 'club_kicked',
   CLUB_ANNOUNCEMENT = 'club_announcement',
   CLUB_PERFECT_GAME = 'club_perfect_game',
+  CLUB_EVENT_REMINDER = 'club_event_reminder',
 }
 
 /**

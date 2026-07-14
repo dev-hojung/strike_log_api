@@ -71,6 +71,36 @@ export class GroupsController {
   }
 
   // ──────────────────────────────────────
+  //  초대 코드로 가입 (승인 없이 즉시 가입)
+  //  주의: `@Get(':id')` 이전에 정의해야 한다.
+  // ──────────────────────────────────────
+
+  @ApiOperation({ summary: '초대 코드로 클럽 미리보기 조회' })
+  @ApiParam({ name: 'code', description: '초대 코드', example: 'ABCD2345' })
+  @Get('by-code/:code')
+  getGroupByInviteCode(@Param('code') code: string) {
+    return this.groupsService.getGroupByInviteCode(code);
+  }
+
+  @ApiOperation({ summary: '초대 코드로 클럽 즉시 가입' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['code'],
+      properties: {
+        code: { type: 'string', example: 'ABCD2345' },
+      },
+    },
+  })
+  @Post('join-by-code')
+  joinByInviteCode(
+    @CurrentUser('id') userId: string,
+    @Body() body: { code: string },
+  ) {
+    return this.groupsService.joinByInviteCode(body?.code, userId);
+  }
+
+  // ──────────────────────────────────────
   //  클럽 생성 신청 승인제 (creation-requests)
   // ──────────────────────────────────────
   // 주의: NestJS 라우트 매칭은 정의 순서를 따르므로
@@ -265,6 +295,24 @@ export class GroupsController {
     @CurrentUser('id') userId: string,
   ) {
     return this.groupsService.rejectJoinRequest(+id, +requestId, userId);
+  }
+
+  // ──────────────────────────────────────
+  //  초대 코드 관리 (STAFF+)
+  // ──────────────────────────────────────
+
+  @ApiOperation({ summary: '클럽 초대 코드 조회 (없으면 발급, STAFF+)' })
+  @ApiParam({ name: 'id', description: '클럽 ID', example: '1' })
+  @Get(':id/invite-code')
+  getInviteCode(@Param('id') id: string, @CurrentUser('id') userId: string) {
+    return this.groupsService.getOrCreateInviteCode(+id, userId);
+  }
+
+  @ApiOperation({ summary: '클럽 초대 코드 재발급 (회전, STAFF+)' })
+  @ApiParam({ name: 'id', description: '클럽 ID', example: '1' })
+  @Post(':id/invite-code')
+  rotateInviteCode(@Param('id') id: string, @CurrentUser('id') userId: string) {
+    return this.groupsService.rotateInviteCode(+id, userId);
   }
 
   @ApiOperation({ summary: '클럽 멤버 목록 조회' })

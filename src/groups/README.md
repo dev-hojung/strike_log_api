@@ -6,6 +6,7 @@
 
 - 클럽 생성 신청 → 관리자 승인 플로우
 - 클럽 가입 신청 → 운영진 이상 승인 플로우
+- **초대 코드** → 코드 보유자는 승인 없이 즉시 가입 (1인 1클럽 정책 유지)
 - 클럽 리더보드 (평균 점수 기반 순위)
 - 체험판 자동 관리 및 만료 알림 스케줄러
 - **정기전/모임** 생성·참가자·레인배치·결과집계
@@ -117,6 +118,18 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `POST` | `/groups/:id/join-requests/:requestId/approve` | STAFF+ | 가입 신청 승인 |
 | `POST` | `/groups/:id/join-requests/:requestId/reject` | STAFF+ | 가입 신청 거절 |
 
+### 초대 코드
+
+| HTTP | 경로 | 권한 | 설명 |
+|------|------|------|------|
+| `GET` | `/groups/by-code/:code` | 누구나 | 초대 코드로 클럽 미리보기(id·이름·설명·지역·멤버수). 무효 코드 404 |
+| `POST` | `/groups/join-by-code` `{ code }` | 누구나 | 초대 코드로 즉시 가입(승인 생략). 무효 404, 이미 소속 409. 반환: 가입 클럽 상세 |
+| `GET` | `/groups/:id/invite-code` | STAFF+ | 클럽 초대 코드 조회(없으면 지연 발급). 반환: `{ inviteCode }` |
+| `POST` | `/groups/:id/invite-code` | STAFF+ | 초대 코드 재발급(회전, 이전 코드 무효화). 반환: `{ inviteCode }` |
+
+> **정적 라우트 순서**: `by-code/:code`·`join-by-code`는 `@Get(':id')`보다 먼저 정의됨.
+> 코드는 대문자 영숫자 8자(혼동 문자 0/O/1/I/L 제외), `groups.invite_code`에 전역 유니크로 저장.
+
 ### 클럽 멤버
 
 | HTTP | 경로 | 권한 | 설명 |
@@ -160,6 +173,7 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 - 클럽 CRUD + 구독/체험판 관리
 - **권한 헬퍼**: `getMembership`, `assertOwner`, `assertStaffOrAbove` (중앙화, ClubEventsService에서도 재사용)
 - 가입 신청 승인/거절 (알림 수신자: OWNER + STAFF 전원)
+- **초대 코드**: `getOrCreateInviteCode`/`rotateInviteCode`(STAFF+), `getGroupByInviteCode`(미리보기), `joinByInviteCode`(즉시 가입). 코드 생성은 혼동 없는 8자 + 충돌 재시도로 전역 유니크 보장. 즉시 가입도 1인 1클럽·중복 멤버십 검증을 거침.
 - 멤버 관리: `appointStaff`(임명), `revokeStaff`(해제), `transferOwnership`(이양), `kickMember`(추방)
 - 공지사항 CRUD
 - 리더보드 집계
@@ -196,6 +210,8 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `1801000000000-SplitGroupRoles.ts` | enum ADMIN/MEMBER → OWNER/STAFF/MEMBER 전환 + 데이터 변환 |
 | `1802000000000-ClubEventDateToDatetime.ts` | `club_events.event_date` DATE → DATETIME 확장 |
 | `1803000000000-AddClubEventReminder.ts` | `club_events.reminder_sent` 추가 + `notifications.type` enum에 `club_event_reminder` 확장 |
+| `1804000000000-AddTeamBetMode.ts` | `game_rooms.team_mode`/`team_count` + `game_room_participants.team_no` (내기 팀전) |
+| `1805000000000-AddInviteCodeToGroups.ts` | `groups.invite_code VARCHAR(12) NULL` + `UQ_groups_invite_code` 유니크 인덱스 (초대 코드) |
 
 > `migrationsRun: true` 설정으로 서버 기동 시 자동 적용됨. **배포 전 DB 백업 필수.**
 

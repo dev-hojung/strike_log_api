@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { randomInt } from 'crypto';
 import { Group, SubscriptionStatus } from './entities/group.entity';
 import { GroupMember, GroupRole, GROUP_ROLE_RANK } from './entities/group-member.entity';
 import { GroupJoinRequest, JoinRequestStatus } from './entities/group-join-request.entity';
@@ -646,6 +647,148 @@ export class GroupsService implements OnModuleInit {
       ],
     });
     return approvers.map((m) => m.user_id);
+  }
+
+  // ──────────────────────────────────────
+  //  초대 코드 (승인 없이 즉시 가입)
+  // ──────────────────────────────────────
+
+  /** 초대 코드 문자 집합. 혼동 문자(0/O/1/I/L) 제외. */
+  private static readonly INVITE_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  private static readonly INVITE_CODE_LENGTH = 8;
+
+  /** 혼동 없는 랜덤 초대 코드 문자열 생성. */
+  private generateInviteCodeString(): string {
+    const alphabet = GroupsService.INVITE_CODE_ALPHABET;
+    let code = '';
+    for (let i = 0; i < GroupsService.INVITE_CODE_LENGTH; i++) {
+      code += alphabet[randomInt(alphabet.length)];
+    }
+    return code;
+  }
+
+  /** 전역 유니크가 보장되는 초대 코드 생성(충돌 시 재시도). */
+  private async generateUniqueInviteCode(): Promise<string> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const code = this.generateInviteCodeString();
+      const exists = await this.groupRepository.findOne({
+        where: { invite_code: code },
+      });
+      if (!exists) return code;
+    }
+    throw new ConflictException('초대 코드 생성에 실패했습니다. 잠시 후 다시 시도해주세요.');
+  }
+
+  /** 입력 코드 정규화(공백 제거 + 대문자). */
+  private normalizeInviteCode(raw: string): string {
+    return (raw ?? '').trim().toUpperCase();
+  }
+
+  /**
+   * 클럽 초대 코드 조회. 아직 없으면 지연 생성(STAFF+).
+   */
+  async getOrCreateInviteCode(
+    groupId: number,
+    userId: string,
+  ): Promise<{ inviteCode: string }> {
+    await this.assertStaffOrAbove(groupId, userId);
+    const group = await this.groupRepository.findOne({ where: { id: groupId } });
+    if (!group) throw new NotFoundException('클럽을 찾을 수 없습니다.');
+    if (!group.invite_code) {
+      group.invite_code = await this.generateUniqueInviteCode();
+      await this.groupRepository.save(group);
+    }
+    return { inviteCode: group.invite_code };
+  }
+
+  /**
+   * 클럽 초대 코드 회전(재발급). 이전 코드는 즉시 무효화(STAFF+).
+   */
+  async rotateInviteCode(
+    groupId: number,
+    userId: string,
+  ): Promise<{ inviteCode: string }> {
+    await this.assertStaffOrAbove(groupId, userId);
+    const group = await this.groupRepository.findOne({ where: { id: groupId } });
+    if (!group) throw new NotFoundException('클럽을 찾을 수 없습니다.');
+    group.invite_code = await this.generateUniqueInviteCode();
+    await this.groupRepository.save(group);
+    return { inviteCode: group.invite_code };
+  }
+
+  /**
+   * 초대 코드로 클럽 미리보기 조회(비멤버 열람용).
+   * 가입 결정을 위한 최소 정보만 반환.
+   */
+  async getGroupByInviteCode(rawCode: string) {
+    const code = this.normalizeInviteCode(rawCode);
+    if (!code) throw new NotFoundException('유효하지 않은 초대 코드입니다.');
+    const group = await this.groupRepository.findOne({
+      where: { invite_code: code },
+    });
+    if (!group) throw new NotFoundException('유효하지 않은 초대 코드입니다.');
+    const memberCount = await this.groupMemberRepository.count({
+      where: { group_id: group.id },
+    });
+    return {
+      id: group.id,
+      name: group.name,
+      description: group.description ?? null,
+      activity_region: group.activity_region ?? null,
+      cover_image_url: group.cover_image_url ?? null,
+      memberCount,
+    };
+  }
+
+  /**
+   * 초대 코드로 클럽 즉시 가입(승인 생략). 1인 1클럽 정책은 유지.
+   * 반환값은 가입한 클럽 상세(getGroupDetail)로, 앱이 곧바로 진입할 수 있게 한다.
+   */
+  async joinByInviteCode(rawCode: string, userId: string) {
+    const code = this.normalizeInviteCode(rawCode);
+    if (!code) throw new NotFoundException('유효하지 않은 초대 코드입니다.');
+    const group = await this.groupRepository.findOne({
+      where: { invite_code: code },
+    });
+    if (!group) throw new NotFoundException('유효하지 않은 초대 코드입니다.');
+
+    // 이미 이 클럽 멤버인지 확인
+    const existing = await this.groupMemberRepository.findOne({
+      where: { group_id: group.id, user_id: userId },
+    });
+    if (existing) {
+      throw new ConflictException('이미 가입된 클럽입니다.');
+    }
+
+    // 1인 1클럽 정책: 이미 다른 클럽에 가입돼 있으면 차단.
+    const otherMembership = await this.groupMemberRepository.findOne({
+      where: { user_id: userId },
+    });
+    if (otherMembership) {
+      throw new ConflictException(
+        '이미 가입된 클럽이 있어 다른 클럽에 가입할 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
+      );
+    }
+
+    // 멤버 즉시 추가 (승인 생략)
+    const member = this.groupMemberRepository.create({
+      group_id: group.id,
+      user_id: userId,
+      role: GroupRole.MEMBER,
+    });
+    await this.groupMemberRepository.save(member);
+
+    // 계정 단위 클럽 체험 시작(멱등)
+    await this.usersService.ensureClubTrialStarted(userId);
+
+    // 신규 멤버십 → 배지 평가 (실패해도 가입 흐름 차단 X)
+    void this.badgesService
+      .checkAndAward(userId)
+      .catch((err) =>
+        console.error('[Groups] 초대 코드 가입 후 배지 평가 실패:', err),
+      );
+
+    return this.getGroupDetail(group.id);
   }
 
   /**

@@ -52,6 +52,14 @@ export class Group {
   cover_image_url: string;
 
   /**
+   * 클럽 초대 코드 (대문자 영숫자, 혼동 문자 제외). 미발급 시 null.
+   * 코드를 아는 사용자는 승인 없이 즉시 가입(1인 1클럽 정책은 유지).
+   * 운영진(STAFF+)이 발급/회전. 회전 시 이전 코드 무효화.
+   */
+  @Column({ type: 'varchar', length: 12, nullable: true, unique: true })
+  invite_code: string | null;
+
+  /**
    * 소속 멤버 목록
    */
   @OneToMany('GroupMember', 'group', { cascade: true })

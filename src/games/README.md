@@ -29,7 +29,9 @@
 |------|------|------|
 | `POST` | `/games` | 새로운 게임 기록 생성 (frames, 총점, 위치, 클럽 게임 여부 등) |
 | `GET` | `/games/club/:room_id` | 같은 방 코드로 저장된 클럽 게임 참가자 전원 기록 조회 |
-| `GET` | `/games/users/:user_id/statistics` | 유저 통계 조회 (종합/개인/클럽 평균, 최고점, 최근 10게임, 월별 트렌드) — 본인/관리자/**같은 클럽 멤버** |
+| `GET` | `/games/users/:user_id/statistics?trend=N` | 유저 통계 조회 (종합/개인/클럽 평균, 최고점, 최근 N게임(기본10·최대50), 월별 트렌드) — 본인/관리자/**같은 클럽 멤버** |
+| `GET` | `/games/users/:user_id/center-stats` | 볼링장(location)별 통계 (게임수/평균/최고/최근방문, "미지정" 버킷 분리) — 본인/관리자/**같은 클럽 멤버** |
+| `GET` | `/games/users/:user_id/monthly-averages?months=N` | 최근 N개월(기본6·최대24) 월별 평균 점수+게임수 (빈 달 포함) — 본인/관리자/**같은 클럽 멤버** |
 | `GET` | `/games/users/:user_id/recent` | 최근 게임 1건 상세 조회 — 본인/관리자만 |
 | `GET` | `/games/me` | 내 게임 기록 목록 조회 (최신순) |
 | `GET` | `/games/users/:user_id/monthly-frame-stats` | 이번 달 프레임 통계 (스트라이크/스페어/오픈/올커버 게임 수) — 본인/관리자/**같은 클럽 멤버** |

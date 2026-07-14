@@ -352,7 +352,8 @@ export class GamesService {
   /**
    * 유저의 볼링 통계 정보 (평균, 최고 점수, 최근 10경기) 조회
    */
-  async getUserStatistics(user_id: string) {
+  async getUserStatistics(user_id: string, trendLimit = 10) {
+    const safeTrend = Math.min(Math.max(Math.trunc(trendLimit) || 10, 1), 50);
     const allGames = await this.gameRepository.find({
       where: { user_id },
       order: { play_date: 'DESC', created_at: 'DESC' },
@@ -399,15 +400,15 @@ export class GamesService {
       }
     });
 
-    // 최근 10경기만 frames join (성능 위해 전체 allGames에 join하지 않음)
-    const recent10 = await this.gameRepository.find({
+    // 최근 N경기만 frames join (성능 위해 전체 allGames에 join하지 않음). N=trendLimit(기본 10, 최대 50).
+    const recentGames = await this.gameRepository.find({
       where: { user_id },
       order: { play_date: 'DESC', created_at: 'DESC' },
-      take: 10,
+      take: safeTrend,
       relations: ['frames'],
     });
 
-    const recentTrend = recent10
+    const recentTrend = recentGames
       .slice()
       .reverse()
       .map((game) => {
@@ -525,6 +526,110 @@ export class GamesService {
       recentTrend,
       monthlyTrend,
     };
+  }
+
+  /**
+   * 볼링장(location)별 통계 집계.
+   *
+   * location은 free-text이므로 공백 정규화 + 소문자 통일로 그룹핑한다
+   * ("강남 볼링장 " ↔ "강남볼링장 " 등 표기 흔들림 흡수). 표시명은 그룹 내
+   * 가장 최근 표기를 사용한다. 비어있는 location은 "미지정" 버킷으로 분리.
+   * 게임 수 내림차순 정렬.
+   */
+  async getCenterStats(user_id: string) {
+    const games = await this.gameRepository.find({
+      where: { user_id },
+      select: { id: true, total_score: true, location: true, play_date: true },
+      order: { play_date: 'DESC', created_at: 'DESC' },
+    });
+
+    const UNSPECIFIED = '미지정';
+    const normalize = (loc: string | null): string =>
+      (loc ?? '').replace(/\s+/g, ' ').trim();
+
+    type Bucket = {
+      center: string;
+      gameCount: number;
+      sum: number;
+      highestScore: number;
+      lastPlayed: Date | null;
+    };
+    const buckets = new Map<string, Bucket>();
+
+    for (const g of games) {
+      const display = normalize(g.location);
+      const key = display === '' ? '__unspecified__' : display.toLowerCase();
+      let b = buckets.get(key);
+      if (!b) {
+        // games가 play_date DESC 정렬이므로 first-seen 표기가 가장 최근 표기.
+        b = {
+          center: display === '' ? UNSPECIFIED : display,
+          gameCount: 0,
+          sum: 0,
+          highestScore: 0,
+          lastPlayed: null,
+        };
+        buckets.set(key, b);
+      }
+      b.gameCount += 1;
+      b.sum += g.total_score;
+      if (g.total_score > b.highestScore) b.highestScore = g.total_score;
+      if (!b.lastPlayed || new Date(g.play_date) > new Date(b.lastPlayed)) {
+        b.lastPlayed = g.play_date;
+      }
+    }
+
+    return Array.from(buckets.values())
+      .map((b) => ({
+        center: b.center,
+        gameCount: b.gameCount,
+        averageScore: Math.round(b.sum / b.gameCount),
+        highestScore: b.highestScore,
+        lastPlayed: b.lastPlayed,
+      }))
+      .sort((a, b) => b.gameCount - a.gameCount);
+  }
+
+  /**
+   * 최근 N개월(기본 6) 월별 평균 점수 + 게임 수.
+   * 게임이 없는 달도 빈 버킷(averageScore=null, gameCount=0)으로 채워 그래프 연속성을 보장한다.
+   * 오래된 → 최신 순으로 반환.
+   */
+  async getMonthlyAverages(user_id: string, months = 6) {
+    const safeMonths = Math.min(Math.max(Math.trunc(months) || 6, 1), 24);
+    const games = await this.gameRepository.find({
+      where: { user_id },
+      select: { id: true, total_score: true, play_date: true },
+    });
+
+    const map = new Map<string, { sum: number; count: number }>();
+    for (const g of games) {
+      const d = new Date(g.play_date);
+      const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const e = map.get(ym) ?? { sum: 0, count: 0 };
+      e.sum += g.total_score;
+      e.count += 1;
+      map.set(ym, e);
+    }
+
+    const now = new Date();
+    const out: {
+      ym: string;
+      averageScore: number | null;
+      gameCount: number;
+    }[] = [];
+    for (let i = safeMonths - 1; i >= 0; i--) {
+      // Date(y, m-i, 1)은 음수 월도 연도 롤오버로 정상 처리.
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const e = map.get(ym);
+      out.push({
+        ym,
+        averageScore: e && e.count > 0 ? Math.round(e.sum / e.count) : null,
+        gameCount: e?.count ?? 0,
+      });
+    }
+    return out;
   }
 
   /**

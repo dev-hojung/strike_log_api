@@ -1,5 +1,5 @@
-import { Controller, Get, Post, Body, Param, ForbiddenException } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiParam, ApiBody, ApiBearerAuth } from '@nestjs/swagger';
+import { Controller, Get, Post, Body, Param, Query, ForbiddenException } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiParam, ApiQuery, ApiBody, ApiBearerAuth } from '@nestjs/swagger';
 import { GamesService } from './games.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { isPlatformAdmin } from '../common/admin';
@@ -84,13 +84,47 @@ export class GamesController {
    * 사용자 통계 (평균 점수, 최고 점수, 최근 10게임) 조회
    * 본인 또는 플랫폼 관리자만 접근 가능 (보수적 정책).
    */
-  @ApiOperation({ summary: '유저 통계 조회 (평균/최고/최근 10게임) — 본인/관리자/같은 클럽 멤버' })
+  @ApiOperation({ summary: '유저 통계 조회 (평균/최고/최근 N게임) — 본인/관리자/같은 클럽 멤버' })
   @ApiParam({ name: 'user_id', description: '유저 ID', example: 'uuid-1234' })
+  @ApiQuery({ name: 'trend', required: false, description: '최근 추세 게임 수 (기본 10, 최대 50)', example: 20 })
   @Get('users/:user_id/statistics')
-  async getUserStatistics(@Param('user_id') user_id: string, @CurrentUser('id') actorId: string) {
+  async getUserStatistics(
+    @Param('user_id') user_id: string,
+    @CurrentUser('id') actorId: string,
+    @Query('trend') trend?: string,
+  ) {
     // 본인/관리자 + 같은 클럽 멤버까지 허용 (클럽 멤버 간 통계 비교 UX).
     await this.gamesService.assertSelfOrAdminOrClubMate(actorId, user_id);
-    return this.gamesService.getUserStatistics(user_id);
+    const trendLimit = trend != null ? parseInt(trend, 10) : 10;
+    return this.gamesService.getUserStatistics(user_id, trendLimit);
+  }
+
+  /**
+   * 볼링장(location)별 통계 — 본인/관리자/같은 클럽 멤버.
+   */
+  @ApiOperation({ summary: '볼링장별 통계 조회 (게임수/평균/최고/최근방문) — 본인/관리자/같은 클럽 멤버' })
+  @ApiParam({ name: 'user_id', description: '유저 ID', example: 'uuid-1234' })
+  @Get('users/:user_id/center-stats')
+  async getCenterStats(@Param('user_id') user_id: string, @CurrentUser('id') actorId: string) {
+    await this.gamesService.assertSelfOrAdminOrClubMate(actorId, user_id);
+    return this.gamesService.getCenterStats(user_id);
+  }
+
+  /**
+   * 최근 N개월 월별 평균 점수 — 본인/관리자/같은 클럽 멤버.
+   */
+  @ApiOperation({ summary: '월별 평균 점수 조회 (최근 N개월) — 본인/관리자/같은 클럽 멤버' })
+  @ApiParam({ name: 'user_id', description: '유저 ID', example: 'uuid-1234' })
+  @ApiQuery({ name: 'months', required: false, description: '조회할 개월 수 (기본 6, 최대 24)', example: 6 })
+  @Get('users/:user_id/monthly-averages')
+  async getMonthlyAverages(
+    @Param('user_id') user_id: string,
+    @CurrentUser('id') actorId: string,
+    @Query('months') months?: string,
+  ) {
+    await this.gamesService.assertSelfOrAdminOrClubMate(actorId, user_id);
+    const m = months != null ? parseInt(months, 10) : 6;
+    return this.gamesService.getMonthlyAverages(user_id, m);
   }
 
   /**

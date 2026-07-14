@@ -14,20 +14,29 @@
 
 | 이벤트 | 페이로드 | 설명 |
 |--------|---------|------|
-| `createRoom` | `{ nickname?: string }` | 새 방 생성 (클럽 유저만) |
+| `createRoom` | `{ nickname?, mode?: 'club'\|'bet', betMemo?, maxPlayers?, teamMode?, teamCount? }` | 새 방 생성 (클럽은 클럽유저만, 내기는 누구나). `teamMode`는 내기 팀전 |
 | `joinRoom` | `{ roomId: string; nickname?: string }` | 기존 방 입장 |
-| `updateScore` | `{ roomId: string; score: number; strikes?: number; spares?: number; opens?: number }` | 점수 및 통계 업데이트 |
+| `updateScore` | `{ roomId, score, strikes?, spares?, opens? }` | 점수 및 통계 업데이트 |
+| `updateHandicap` | `{ roomId, targetUserId, handicap }` | 내기 핸디캡 설정 (호스트, 시작 전) |
+| `suggestHandicaps` | `{ roomId }` | 자동 핸디캡 추천 요청 (→ `handicapSuggestions`) |
+| `assignTeam` | `{ roomId, targetUserId, teamNo\|null }` | **내기 팀전 팀 배정** (호스트, 시작 전, null=해제) |
+| `autoAssignTeams` | `{ roomId }` | **내기 팀전 자동 배정** (평균 기반 스네이크 밸런싱, 호스트) |
 | `leaveRoom` | `{ roomId: string }` | 방 퇴장 |
-| `startGame` | `{ roomId: string }` | 게임 시작 (호스트만) |
+| `startGame` | `{ roomId: string }` | 게임 시작 (호스트만; 팀전은 전원 팀 배정 + 각 팀 ≥1명 검증) |
+| `finishGame` | `{ roomId: string }` | 게임 종료 + 순위 계산 (호스트만) |
 
 ### 서버 → 클라이언트
 
 | 이벤트 | 페이로드 | 설명 |
 |--------|---------|------|
 | `roomCreated` | `{ roomId: string; state: GameRoomState }` | 방 생성 완료 |
-| `roomStateUpdated` | `GameRoomState` | 방 상태 변경 (참가/퇴장/점수 갱신 시) |
-| `gameStarted` | `{ roomId: string; participants: Record<string, RoomParticipant> }` | 게임 시작 알림 |
+| `roomStateUpdated` | `GameRoomState` | 방 상태 변경. 팀전이면 `teamMode/teamCount` + 참가자별 `teamNo` 포함 |
+| `gameStarted` | `{ roomId; participants }` | 게임 시작 알림 |
+| `handicapSuggestions` | `{ roomId, suggestions: [{userId, suggestedHandicap, avg}] }` | 핸디캡 추천 결과 |
+| `gameEnded` | `{ roomId, mode, betMemo, teamMode, rankings: [...], teams: TeamResult[]\|null }` | 종료 + 개인 순위(+팀전이면 팀 순위) |
 | `error` | `{ message: string }` | 에러 메시지 |
+
+> **팀 집계**: `TeamResult = { teamNo, memberCount, teamScore(멤버 핸디적용 점수 평균, 반올림), rank, members[] }`. 팀 순위는 `teamScore` 내림차순(동점 공동 순위). 개인 `rankings`는 팀전에서도 함께 반환.
 
 ## 서비스 책임
 

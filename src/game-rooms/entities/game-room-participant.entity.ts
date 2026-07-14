@@ -30,6 +30,10 @@ export class GameRoomParticipant {
   @Column({ type: 'int', default: 0 })
   handicap: number;
 
+  /** 내기 팀전 팀 번호 (1..team_count). 개인전/미배정은 null. */
+  @Column({ type: 'tinyint', unsigned: true, nullable: true })
+  team_no: number | null;
+
   @Column({ type: 'int', nullable: true })
   strikes: number | null;
 

@@ -34,11 +34,44 @@ export interface GameRoomState {
   mode: GameRoomMode;
   betMemo: string | null;
   maxPlayers: number;
+  /** 내기 팀전 여부 */
+  teamMode: boolean;
+  /** 팀 수 (2~3), 개인전이면 null */
+  teamCount: number | null;
   participants: Record<
     string,
-    RoomParticipant & { handicap?: number }
+    RoomParticipant & { handicap?: number; teamNo?: number | null }
   >;
   createdAt: Date;
+}
+
+/** 팀전 결과 1팀 */
+export interface TeamResult {
+  teamNo: number;
+  memberCount: number;
+  /** 팀 점수 = 멤버 핸디 적용 점수 평균(반올림) */
+  teamScore: number;
+  rank: number;
+  members: Array<{
+    userId: string;
+    nickname: string;
+    score: number;
+    handicap: number;
+    adjustedScore: number;
+  }>;
+}
+
+export interface FinishResult {
+  rankings: Array<{
+    userId: string;
+    nickname: string;
+    score: number;
+    handicap: number;
+    adjustedScore: number;
+    rank: number;
+  }>;
+  /** 팀전이면 팀 순위, 아니면 null */
+  teams: TeamResult[] | null;
 }
 
 /**
@@ -93,6 +126,8 @@ export class GameRoomsService {
       mode?: GameRoomMode;
       betMemo?: string | null;
       maxPlayers?: number;
+      teamMode?: boolean;
+      teamCount?: number;
     },
   ): Promise<string> {
     const mode = opts?.mode ?? GameRoomMode.CLUB;
@@ -109,6 +144,12 @@ export class GameRoomsService {
       6,
     );
 
+    // 팀전은 내기 모드에서만. 팀 수는 2~3으로 클램프.
+    const teamMode = mode === GameRoomMode.BET && opts?.teamMode === true;
+    const teamCount = teamMode
+      ? Math.min(Math.max(opts?.teamCount ?? 2, 2), 3)
+      : null;
+
     for (let attempt = 0; attempt < 5; attempt++) {
       const id = this.generateRoomId();
       const exists = await this.roomRepository.findOne({ where: { id } });
@@ -121,6 +162,8 @@ export class GameRoomsService {
         mode,
         bet_memo: mode === GameRoomMode.BET ? (opts?.betMemo ?? null) : null,
         max_players: maxPlayers,
+        team_mode: teamMode,
+        team_count: teamCount,
       });
       await this.roomRepository.save(room);
 
@@ -256,16 +299,7 @@ export class GameRoomsService {
    * 게임 종료 처리 + 핸디 적용 순위 계산.
    * roomState 그대로 두고 status만 finished로 전환 (cron이 6시간 후 정리).
    */
-  async finishAndRank(roomId: string): Promise<
-    Array<{
-      userId: string;
-      nickname: string;
-      score: number;
-      handicap: number;
-      adjustedScore: number;
-      rank: number;
-    }>
-  > {
+  async finishAndRank(roomId: string): Promise<FinishResult> {
     const room = await this.roomRepository.findOne({ where: { id: roomId } });
     if (!room) throw new Error('존재하지 않는 방입니다.');
 
@@ -275,25 +309,181 @@ export class GameRoomsService {
       where: { room_id: roomId },
       order: { joined_at: 'ASC' },
     });
+    const isBet = room.mode === GameRoomMode.BET;
     const items = participants
       .map((p) => ({
         userId: p.user_id,
         nickname: p.nickname,
         score: p.score,
-        handicap: room.mode === GameRoomMode.BET ? p.handicap : 0,
-        adjustedScore:
-          p.score + (room.mode === GameRoomMode.BET ? p.handicap : 0),
+        handicap: isBet ? p.handicap : 0,
+        adjustedScore: p.score + (isBet ? p.handicap : 0),
+        teamNo: p.team_no,
       }))
       .sort((a, b) => b.adjustedScore - a.adjustedScore);
+
+    // 개인 순위 (동점 공동 순위)
     let rank = 0;
     let lastScore: number | null = null;
-    return items.map((item, idx) => {
+    const rankings = items.map((item, idx) => {
       if (item.adjustedScore !== lastScore) {
         rank = idx + 1;
         lastScore = item.adjustedScore;
       }
-      return { ...item, rank };
+      const { teamNo: _teamNo, ...rest } = item;
+      return { ...rest, rank };
     });
+
+    // 팀전이면 팀 집계 (팀 점수 = 멤버 핸디 적용 점수 평균, 반올림)
+    let teams: TeamResult[] | null = null;
+    if (isBet && room.team_mode) {
+      const byTeam = new Map<number, typeof items>();
+      for (const it of items) {
+        if (it.teamNo == null) continue; // 미배정은 팀 집계 제외
+        const arr = byTeam.get(it.teamNo) ?? [];
+        arr.push(it);
+        byTeam.set(it.teamNo, arr);
+      }
+      const rawTeams = Array.from(byTeam.entries()).map(([teamNo, members]) => {
+        const sum = members.reduce((s, m) => s + m.adjustedScore, 0);
+        const teamScore = Math.round(sum / members.length);
+        return {
+          teamNo,
+          memberCount: members.length,
+          teamScore,
+          members: members
+            .map((m) => ({
+              userId: m.userId,
+              nickname: m.nickname,
+              score: m.score,
+              handicap: m.handicap,
+              adjustedScore: m.adjustedScore,
+            }))
+            .sort((a, b) => b.adjustedScore - a.adjustedScore),
+        };
+      });
+      rawTeams.sort((a, b) => b.teamScore - a.teamScore);
+      let trank = 0;
+      let lastTeam: number | null = null;
+      teams = rawTeams.map((t, idx) => {
+        if (t.teamScore !== lastTeam) {
+          trank = idx + 1;
+          lastTeam = t.teamScore;
+        }
+        return { ...t, rank: trank };
+      });
+    }
+
+    return { rankings, teams };
+  }
+
+  /**
+   * 팀 배정 (호스트, 게임 시작 전, 내기 팀전 방만).
+   * teamNo는 1..team_count 범위. null이면 배정 해제.
+   */
+  async assignTeam(
+    roomId: string,
+    requesterId: string,
+    targetUserId: string,
+    teamNo: number | null,
+  ): Promise<void> {
+    const room = await this.roomRepository.findOne({ where: { id: roomId } });
+    if (!room) throw new Error('존재하지 않는 방입니다.');
+    if (room.mode !== GameRoomMode.BET || !room.team_mode) {
+      throw new Error('팀전 방에서만 팀을 배정할 수 있습니다.');
+    }
+    if (room.host_id !== requesterId) {
+      throw new Error('호스트만 팀을 배정할 수 있습니다.');
+    }
+    if (room.status !== GameRoomStatus.WAITING) {
+      throw new Error('게임 시작 후엔 팀을 변경할 수 없습니다.');
+    }
+    let normalized: number | null = null;
+    if (teamNo != null) {
+      const t = Math.trunc(teamNo);
+      if (t < 1 || t > (room.team_count ?? 2)) {
+        throw new Error('유효하지 않은 팀 번호입니다.');
+      }
+      normalized = t;
+    }
+    const participant = await this.participantRepository.findOne({
+      where: { room_id: roomId, user_id: targetUserId },
+    });
+    if (!participant) throw new Error('해당 참가자가 방에 없습니다.');
+    participant.team_no = normalized;
+    await this.participantRepository.save(participant);
+  }
+
+  /**
+   * 자동 팀 배정 (호스트, 시작 전). 참가자 평균 점수 내림차순 → 스네이크 분배로
+   * 팀 실력 균형을 맞춘다 (정기전 TEAM 배치와 동일한 사상).
+   */
+  async autoAssignTeams(roomId: string, requesterId: string): Promise<void> {
+    const room = await this.roomRepository.findOne({ where: { id: roomId } });
+    if (!room) throw new Error('존재하지 않는 방입니다.');
+    if (room.mode !== GameRoomMode.BET || !room.team_mode) {
+      throw new Error('팀전 방에서만 팀을 배정할 수 있습니다.');
+    }
+    if (room.host_id !== requesterId) {
+      throw new Error('호스트만 팀을 배정할 수 있습니다.');
+    }
+    if (room.status !== GameRoomStatus.WAITING) {
+      throw new Error('게임 시작 후엔 팀을 변경할 수 없습니다.');
+    }
+
+    const teamCount = room.team_count ?? 2;
+    const participants = await this.participantRepository.find({
+      where: { room_id: roomId },
+    });
+    if (participants.length === 0) return;
+
+    // 각 참가자 평균 점수 (기록 없으면 0)
+    const withAvg = await Promise.all(
+      participants.map(async (p) => {
+        const row = await this.gameRepository
+          .createQueryBuilder('g')
+          .select('AVG(g.total_score)', 'avg')
+          .where('g.user_id = :userId', { userId: p.user_id })
+          .getRawOne<{ avg: string | null }>();
+        return { p, avg: Number(row?.avg ?? 0) };
+      }),
+    );
+    withAvg.sort((a, b) => b.avg - a.avg);
+
+    // 스네이크: 0..teamCount-1, then teamCount-1..0, 반복
+    for (let i = 0; i < withAvg.length; i++) {
+      const cycle = Math.floor(i / teamCount);
+      const posInCycle = i % teamCount;
+      const teamIdx =
+        cycle % 2 === 0 ? posInCycle : teamCount - 1 - posInCycle;
+      withAvg[i].p.team_no = teamIdx + 1; // 1-based
+    }
+    await this.participantRepository.save(withAvg.map((w) => w.p));
+  }
+
+  /**
+   * 팀전 시작 가능 여부 검증용: 모든 참가자가 팀 배정됐고, 각 팀에 최소 1명인지.
+   * @returns 문제 없으면 null, 있으면 사용자 메시지.
+   */
+  async validateTeamsReady(roomId: string): Promise<string | null> {
+    const room = await this.roomRepository.findOne({ where: { id: roomId } });
+    if (!room || !room.team_mode) return null;
+    const teamCount = room.team_count ?? 2;
+    const participants = await this.participantRepository.find({
+      where: { room_id: roomId },
+    });
+    const counts = new Array<number>(teamCount).fill(0);
+    for (const p of participants) {
+      if (p.team_no == null) {
+        return '모든 참가자를 팀에 배정해야 시작할 수 있습니다.';
+      }
+      if (p.team_no >= 1 && p.team_no <= teamCount) {
+        counts[p.team_no - 1] += 1;
+      }
+    }
+    if (counts.some((c) => c === 0)) {
+      return '각 팀에 최소 1명이 있어야 시작할 수 있습니다.';
+    }
+    return null;
   }
 
   /**
@@ -328,7 +518,10 @@ export class GameRoomsService {
       where: { room_id: roomId },
       order: { joined_at: 'ASC' },
     });
-    const map: Record<string, RoomParticipant & { handicap?: number }> = {};
+    const map: Record<
+      string,
+      RoomParticipant & { handicap?: number; teamNo?: number | null }
+    > = {};
     for (const p of participants) {
       map[p.user_id] = {
         nickname: p.nickname,
@@ -337,6 +530,7 @@ export class GameRoomsService {
         spares: p.spares ?? undefined,
         opens: p.opens ?? undefined,
         handicap: room.mode === GameRoomMode.BET ? p.handicap : undefined,
+        teamNo: room.team_mode ? (p.team_no ?? null) : undefined,
       };
     }
     return {
@@ -346,6 +540,8 @@ export class GameRoomsService {
       mode: room.mode,
       betMemo: room.bet_memo,
       maxPlayers: room.max_players,
+      teamMode: room.team_mode,
+      teamCount: room.team_count,
       participants: map,
       createdAt: room.created_at,
     };

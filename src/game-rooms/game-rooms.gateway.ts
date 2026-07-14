@@ -194,6 +194,8 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
       mode?: 'club' | 'bet';
       betMemo?: string | null;
       maxPlayers?: number;
+      teamMode?: boolean;
+      teamCount?: number;
     },
     @ConnectedSocket() client: Socket,
   ) {
@@ -225,6 +227,8 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
           mode,
           betMemo: data?.betMemo ?? null,
           maxPlayers: data?.maxPlayers,
+          teamMode: data?.teamMode === true,
+          teamCount: data?.teamCount,
         },
       );
       console.log('[GameRooms] Room created:', roomId);
@@ -359,6 +363,15 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
       return;
     }
 
+    // 팀전이면 모든 참가자가 팀 배정됐고 각 팀에 최소 1명인지 검증.
+    if (roomState.teamMode) {
+      const problem = await this.gameRoomsService.validateTeamsReady(data.roomId);
+      if (problem) {
+        client.emit('error', { message: problem });
+        return;
+      }
+    }
+
     // 상태 전이 + 브로드캐스트
     await this.gameRoomsService.setRoomStatus(data.roomId, GameRoomStatus.PLAYING);
     this.emitToRoom(data.roomId, 'gameStarted', {
@@ -436,13 +449,62 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
       return;
     }
     try {
-      const rankings = await this.gameRoomsService.finishAndRank(data.roomId);
+      const result = await this.gameRoomsService.finishAndRank(data.roomId);
       this.emitToRoom(data.roomId, 'gameEnded', {
         roomId: data.roomId,
         mode: state.mode,
         betMemo: state.betMemo,
-        rankings,
+        teamMode: state.teamMode,
+        rankings: result.rankings,
+        teams: result.teams,
       });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      client.emit('error', { message });
+    }
+  }
+
+  /**
+   * 내기 팀전 팀 배정. 호스트만, 게임 시작 전까지만.
+   * teamNo=null이면 배정 해제.
+   */
+  @SubscribeMessage('assignTeam')
+  async handleAssignTeam(
+    @MessageBody()
+    data: { roomId: string; targetUserId: string; teamNo: number | null },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const user = this.requireUser(client);
+    if (!user) return;
+    try {
+      await this.gameRoomsService.assignTeam(
+        data.roomId,
+        user.id,
+        data.targetUserId,
+        data.teamNo == null ? null : Number(data.teamNo),
+      );
+      const roomState = await this.gameRoomsService.getRoomState(data.roomId);
+      this.emitToRoom(data.roomId, 'roomStateUpdated', roomState);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      client.emit('error', { message });
+    }
+  }
+
+  /**
+   * 내기 팀전 자동 팀 배정 (평균 기반 스네이크 밸런싱). 호스트만, 시작 전.
+   */
+  @SubscribeMessage('autoAssignTeams')
+  async handleAutoAssignTeams(
+    @MessageBody() data: { roomId: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const user = this.requireUser(client);
+    if (!user) return;
+    try {
+      await this.gameRoomsService.autoAssignTeams(data.roomId, user.id);
+      const roomState = await this.gameRoomsService.getRoomState(data.roomId);
+      this.emitToRoom(data.roomId, 'roomStateUpdated', roomState);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       client.emit('error', { message });

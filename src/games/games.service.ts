@@ -769,4 +769,109 @@ export class GamesService {
       gameCount: thisMonthGames.length,
     };
   }
+
+  /**
+   * 볼링 특화 스킬 지표. 프레임 원본 투구 데이터로 계산한다.
+   *
+   * - 스페어 전환율: 스페어 기회(1구가 스트라이크가 아닌 프레임) 대비 성공률.
+   *   볼러가 자기 실력을 판단할 때 에버리지 다음으로 보는 핵심 숫자.
+   * - 어려운 스페어: 1구가 5핀 이하(= 5개 이상 남은) 상황의 처리율.
+   *   핀 배치를 저장하지 않아 실제 스플릿 판정은 불가하므로 난이도 대용 지표.
+   * - 1구 평균: 첫 투구 평균 핀 수(스트라이크 포함). 파워/정확도 지표.
+   * - 더블/터키: 연속 스트라이크 2회/3회 발생 횟수.
+   *
+   * @param months 집계 기간(개월). 미지정 시 전체 기간.
+   */
+  async getSkillStats(user_id: string, months?: number) {
+    const games = await this.gameRepository.find({
+      where: { user_id },
+      relations: ['frames'],
+      order: { play_date: 'DESC' },
+    });
+
+    const since = months
+      ? new Date(new Date().setMonth(new Date().getMonth() - months))
+      : null;
+    const target = since
+      ? games.filter((g) => new Date(g.play_date) >= since)
+      : games;
+
+    let spareChances = 0; // 스페어 시도(1구 미스트라이크)
+    let spareConverted = 0; // 그중 성공
+    let hardChances = 0; // 1구 5핀 이하 → 5개 이상 남음
+    let hardConverted = 0;
+    let firstBallSum = 0;
+    let firstBallCount = 0;
+    let doubles = 0;
+    let turkeys = 0;
+
+    for (const game of target) {
+      if (!game.frames?.length) continue;
+      const frames = [...game.frames].sort(
+        (a, b) => a.frame_number - b.frame_number,
+      );
+
+      // 연속 스트라이크: 투구 시퀀스로 환산해 10프레임 보너스까지 반영.
+      const strikeSeq: boolean[] = [];
+
+      for (const f of frames) {
+        const isTenth = f.frame_number >= 10;
+
+        if (f.first_roll != null) {
+          firstBallSum += f.first_roll;
+          firstBallCount++;
+          strikeSeq.push(f.first_roll === 10);
+
+          if (f.first_roll !== 10) {
+            spareChances++;
+            const converted =
+              f.second_roll != null && f.first_roll + f.second_roll === 10;
+            if (converted) spareConverted++;
+
+            if (f.first_roll <= 5) {
+              hardChances++;
+              if (converted) hardConverted++;
+            }
+          }
+        }
+
+        // 10프레임 보너스 투구도 연속 스트라이크 판정에 포함.
+        if (isTenth) {
+          if (f.second_roll != null) strikeSeq.push(f.second_roll === 10);
+          if (f.third_roll != null) strikeSeq.push(f.third_roll === 10);
+        }
+      }
+
+      // 연속 구간 길이 n에서 더블 n-1개, 터키 n-2개가 나온다.
+      let run = 0;
+      for (const isStrike of strikeSeq) {
+        if (isStrike) {
+          run++;
+          if (run >= 2) doubles++;
+          if (run >= 3) turkeys++;
+        } else {
+          run = 0;
+        }
+      }
+    }
+
+    const rate = (num: number, den: number) =>
+      den > 0 ? Math.round((num / den) * 1000) / 10 : null;
+
+    return {
+      gameCount: target.length,
+      spareChances,
+      spareConverted,
+      spareConversionRate: rate(spareConverted, spareChances),
+      hardSpareChances: hardChances,
+      hardSpareConverted: hardConverted,
+      hardSpareConversionRate: rate(hardConverted, hardChances),
+      firstBallAverage:
+        firstBallCount > 0
+          ? Math.round((firstBallSum / firstBallCount) * 10) / 10
+          : null,
+      doubles,
+      turkeys,
+    };
+  }
 }

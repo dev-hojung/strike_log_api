@@ -163,6 +163,36 @@ export class GamesController {
   }
 
   /**
+   * 볼링 특화 스킬 지표 (스페어 전환율, 어려운 스페어, 1구 평균, 더블/터키).
+   * 본인/관리자 + 같은 클럽 멤버까지 허용 (멤버 간 실력 비교 UX).
+   */
+  @ApiOperation({
+    summary:
+      '볼링 스킬 지표 조회 (스페어 전환율/어려운 스페어/1구 평균/더블·터키) — 본인/관리자/같은 클럽 멤버',
+  })
+  @ApiParam({ name: 'user_id', description: '유저 ID', example: 'uuid-1234' })
+  @ApiQuery({
+    name: 'months',
+    required: false,
+    description: '집계 기간(개월). 생략 시 전체 기간, 최대 24',
+    example: 6,
+  })
+  @Get('users/:user_id/skill-stats')
+  async getSkillStats(
+    @Param('user_id') user_id: string,
+    @CurrentUser('id') actorId: string,
+    @Query('months') months?: string,
+  ) {
+    await this.gamesService.assertSelfOrAdminOrClubMate(actorId, user_id);
+    const parsed = months ? Number(months) : undefined;
+    const safeMonths =
+      parsed && Number.isFinite(parsed) && parsed > 0
+        ? Math.min(Math.floor(parsed), 24)
+        : undefined;
+    return this.gamesService.getSkillStats(user_id, safeMonths);
+  }
+
+  /**
    * 게임 상세 기록 조회 — 본인 게임만 조회 가능.
    */
   @ApiOperation({ summary: '게임 상세 기록 조회 — 본인만' })

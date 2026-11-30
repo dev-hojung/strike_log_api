@@ -106,6 +106,15 @@
 5. 성공 시 `is_verified` 플래그를 `true`로 업데이트
 6. 검증 결과 반환
 
+### `purgeOldAuthRecords(): Promise<number>` (Cron, 매시간)
+
+- `created_at`이 `EMAIL_AUTH_RETENTION_MS`(1시간)보다 오래된 `email_auth` 행을 인증 여부와 관계없이 삭제
+- 개인정보처리방침의 "인증 기록은 생성 후 24시간 이내 삭제" 고지의 근거. 보관 기간을 늘리면 방침도 갱신할 것
+
+### 회원 탈퇴 연동
+
+- `UsersService.deleteMe()`가 탈퇴 트랜잭션 안에서 해당 사용자 이메일의 `email_auth` 행을 모두 삭제한다 (`email_auth`에는 `user_id`가 없음)
+
 ---
 
 ## 외부 의존성

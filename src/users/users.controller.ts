@@ -1,11 +1,27 @@
 import { LoginUserDto } from './dto/login-user.dto';
-import { Controller, Get, Post, Body, Patch, Param, Delete, ForbiddenException } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  ForbiddenException,
+  Headers,
+} from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiParam, ApiBody } from '@nestjs/swagger';
 import { UsersService } from './users.service';
 import { Public } from '../auth/public.decorator';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/jwt.strategy';
+import {
+  AUTH_VERSION_HEADER,
+  CLIENT_PLATFORM_HEADER,
+  isAuthV2,
+  normalizePlatform,
+} from '../auth/auth-tokens';
 
 @ApiTags('users')
 @Controller('users')
@@ -20,8 +36,15 @@ export class UsersController {
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Public()
   @Post('login')
-  async login(@Body() body: LoginUserDto) {
-    return this.usersService.login(body.email, body.password);
+  async login(
+    @Body() body: LoginUserDto,
+    @Headers(AUTH_VERSION_HEADER) authVersion?: string,
+    @Headers(CLIENT_PLATFORM_HEADER) platform?: string,
+  ) {
+    return this.usersService.login(body.email, body.password, {
+      authV2: isAuthV2(authVersion),
+      platform: normalizePlatform(platform),
+    });
   }
 
   @ApiOperation({ summary: '이메일/비밀번호 회원가입' })
@@ -40,8 +63,15 @@ export class UsersController {
   @Throttle({ default: { limit: 5, ttl: 3_600_000 } })
   @Public()
   @Post('signup')
-  async signup(@Body() body: { email: string; password?: string; nickname?: string }) {
-    return this.usersService.signup(body.email, body.password, body.nickname);
+  async signup(
+    @Body() body: { email: string; password?: string; nickname?: string },
+    @Headers(AUTH_VERSION_HEADER) authVersion?: string,
+    @Headers(CLIENT_PLATFORM_HEADER) platform?: string,
+  ) {
+    return this.usersService.signup(body.email, body.password, body.nickname, {
+      authV2: isAuthV2(authVersion),
+      platform: normalizePlatform(platform),
+    });
   }
 
 
@@ -130,7 +160,12 @@ export class UsersController {
     if (user.id !== id) {
       throw new ForbiddenException('본인만 비밀번호를 변경할 수 있습니다.');
     }
-    return this.usersService.changePassword(id, body.currentPassword, body.newPassword);
+    return this.usersService.changePassword(
+      id,
+      body.currentPassword,
+      body.newPassword,
+      user.sid,
+    );
   }
 
   /**

@@ -73,6 +73,11 @@ FIREBASE_PROJECT_ID=...
 FIREBASE_CLIENT_EMAIL=...
 FIREBASE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
 TYPEORM_SYNCHRONIZE=false       # 기본 false. 개발에서만 true
+ADMIN_USER_IDS=...              # 플랫폼 관리자 UUID 목록(쉼표 구분)
+DISCORD_ERROR_WEBHOOK_URL=...   # (선택) 서버 에러 알림 채널
+DISCORD_INQUIRY_WEBHOOK_URL=... # (선택) 인앱 문의 알림 채널
+DISCORD_CLUB_REQUEST_WEBHOOK_URL=...  # (선택) 클럽 생성 신청 알림 채널. 없으면 문의 채널로 대체
+DISCORD_CLUB_REQUEST_MENTION=<@사용자ID>  # (선택) 클럽 신청 알림 멘션
 ```
 
 ## 마이그레이션

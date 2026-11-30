@@ -13,7 +13,9 @@ import { Cron } from '@nestjs/schedule';
 import { Server, Socket } from 'socket.io';
 import { GameRoomsService } from './game-rooms.service';
 import { GameRoomMode, GameRoomStatus } from './entities/game-room.entity';
+import { toAuthenticatedUser } from '../auth/jwt.strategy';
 import type { JwtPayload, AuthenticatedUser } from '../auth/jwt.strategy';
+import { authErrorCode } from '../auth/jwt-auth.guard';
 import { DiscordNotifierService } from '../common/discord-notifier.service';
 import { UsersService } from '../users/users.service';
 import { GroupsService } from '../groups/groups.service';
@@ -80,21 +82,28 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
       const token = this.extractToken(client);
       if (!token) {
         console.log('[GameRooms] Connection rejected — missing token:', client.id);
-        client.emit('error', { message: '인증 토큰이 필요합니다.' });
+        client.emit('error', { message: '인증 토큰이 필요합니다.', code: 'token_missing' });
         client.disconnect(true);
         return;
       }
       const payload = await this.jwtService.verifyAsync<JwtPayload>(token);
       const data = client.data as AuthedSocketData;
-      data.user = {
-        id: payload.sub,
-        email: payload.email,
-      };
+      data.user = toAuthenticatedUser(payload);
       console.log(`[GameRooms] Client connected: ${client.id} (user=${payload.sub})`);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
-      console.log(`[GameRooms] Connection rejected — invalid token (${client.id}): ${message}`);
-      client.emit('error', { message: '유효하지 않은 인증 토큰입니다.' });
+      // #124: 앱이 token_expired/token_invalid면 refresh 후 1회 재연결한다.
+      const code = authErrorCode(err);
+      console.log(
+        `[GameRooms] Connection rejected — ${code} (${client.id}): ${message}`,
+      );
+      client.emit('error', {
+        message:
+          code === 'token_expired'
+            ? '인증이 만료되었습니다.'
+            : '유효하지 않은 인증 토큰입니다.',
+        code,
+      });
       client.disconnect(true);
     }
   }

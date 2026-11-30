@@ -7,6 +7,7 @@ import {
   OnModuleInit,
   Inject,
   forwardRef,
+  Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
@@ -27,6 +28,7 @@ import { NotificationType } from '../notifications/entities/notification.entity'
 import { BadgesService } from '../badges/badges.service';
 import { UsersService } from '../users/users.service';
 import { isPlatformAdmin, platformAdminIds } from '../common/admin';
+import { DiscordNotifierService } from '../common/discord-notifier.service';
 
 @Injectable()
 export class GroupsService implements OnModuleInit {
@@ -47,7 +49,10 @@ export class GroupsService implements OnModuleInit {
     private readonly badgesService: BadgesService,
     @Inject(forwardRef(() => UsersService))
     private readonly usersService: UsersService,
+    private readonly discord: DiscordNotifierService,
   ) {}
+
+  private readonly logger = new Logger(GroupsService.name);
 
   // ---------- 클럽 생성 신청 플로우 ----------
 
@@ -106,18 +111,51 @@ export class GroupsService implements OnModuleInit {
     });
     const saved = await this.creationRequestRepository.save(request);
 
-    // 관리자 모두에게 알림
+    // 관리자 알림은 신청 성공과 분리한다: 어떤 채널이 실패해도 신청은 201로 응답.
+    await this.notifyAdminsOfCreationRequest(saved, params.requester_id);
+    return saved;
+  }
+
+  /**
+   * 새 클럽 생성 신청을 관리자에게 알린다 (#123).
+   * 1) 알림함 + FCM: 관리자 앱이 로그인 상태일 때만 푸시 도달
+   * 2) Discord: 로그인 상태와 무관한 채널
+   * 실패는 warn 로그만 남기고 throw 하지 않는다 (Discord 에러 채널 재보고 금지).
+   */
+  private async notifyAdminsOfCreationRequest(
+    saved: GroupCreationRequest,
+    requesterId: string,
+  ): Promise<void> {
     const admins = platformAdminIds();
     if (admins.length > 0) {
-      await this.notificationsService.createBulk(admins, {
-        type: NotificationType.CLUB_CREATION_REQUEST,
-        title: '새 클럽 생성 신청',
-        body: `"${saved.name}" 생성 신청이 접수되었습니다.`,
-        targetId: String(saved.id),
-        actorId: params.requester_id,
-      });
+      try {
+        await this.notificationsService.createBulk(admins, {
+          type: NotificationType.CLUB_CREATION_REQUEST,
+          title: '새 클럽 생성 신청',
+          body: `"${saved.name}" 생성 신청이 접수되었습니다.`,
+          targetId: String(saved.id),
+          actorId: requesterId,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `[CreationRequest #${saved.id}] 관리자 알림 저장 실패 (신청은 접수됨): ${(err as Error).message}`,
+        );
+      }
     }
-    return saved;
+
+    void this.discord
+      .notifyClubCreationRequest({
+        id: saved.id,
+        name: saved.name,
+        description: saved.description,
+        activityRegion: saved.activity_region,
+        createdAt: saved.created_at ?? new Date(),
+      })
+      .catch((err: Error) =>
+        this.logger.warn(
+          `[CreationRequest #${saved.id}] Discord 알림 실패 (신청은 접수됨): ${err.message}`,
+        ),
+      );
   }
 
   /**

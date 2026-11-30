@@ -24,17 +24,77 @@ interface DiscordEmbed {
   timestamp: string;
 }
 
+export interface ClubCreationRequestNotice {
+  id: number;
+  name: string;
+  description?: string | null;
+  activityRegion?: string | null;
+  createdAt: Date;
+}
+
+export interface ClubCreationReminderItem {
+  id: number;
+  name: string;
+  createdAt: Date;
+}
+
 interface ChannelConfig {
   url: string;
   mention: string;
 }
 
+/** 멘션 문자열(`<@123> <@&456>`)에서 허용할 user/role ID만 뽑아낸다. */
+export function parseMentionIds(mention: string): {
+  users: string[];
+  roles: string[];
+} {
+  const users: string[] = [];
+  const roles: string[] = [];
+  for (const m of mention.matchAll(/<@(&?)!?(\d+)>/g)) {
+    (m[1] === '&' ? roles : users).push(m[2]);
+  }
+  return { users, roles };
+}
+
+/** 멘션 무력화용 zero-width space (U+200B). 눈에 안 보이는 리터럴 대신 코드로 명시. */
+export const ZERO_WIDTH_SPACE = String.fromCharCode(0x200b);
+
+/**
+ * 사용자 입력을 Discord 메시지에 안전하게 넣기 위해 정제한다.
+ * - `@everyone`/`@here`/`<@…>` 등 멘션 무력화 (`@` 뒤 zero-width space)
+ * - 마크다운 특수문자 이스케이프
+ * - 줄바꿈 → 공백, 최대 길이 제한
+ */
+export function sanitizeDiscordText(
+  input: string | null | undefined,
+  maxLen: number,
+): string {
+  const raw = (input ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!raw) return '-';
+  const truncated =
+    raw.length > maxLen ? raw.slice(0, maxLen) + '…' : raw;
+  return truncated
+    .replace(/([\\`*_~|>[\]()#:-])/g, '\\$1')
+    .replace(/@/g, '@' + ZERO_WIDTH_SPACE);
+}
+
+/** "N분 전 / N시간 전 / N일 전" (관리자용 경과 시간 표기) */
+export function formatElapsedKo(from: Date, now: Date = new Date()): string {
+  const diffMin = Math.max(0, Math.floor((now.getTime() - from.getTime()) / 60_000));
+  if (diffMin < 60) return `${diffMin}분 전`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}시간 전`;
+  return `${Math.floor(diffHour / 24)}일 전`;
+}
+
 /**
  * Discord 채널 알림 서비스.
  *
- * 두 종류의 채널을 분리해서 운용한다:
+ * 세 종류의 채널을 분리해서 운용한다:
  * - 에러: DISCORD_ERROR_WEBHOOK_URL (+ 선택 DISCORD_ALERT_MENTION)
  * - 문의: DISCORD_INQUIRY_WEBHOOK_URL (+ 선택 DISCORD_INQUIRY_MENTION)
+ * - 클럽 생성 신청: DISCORD_CLUB_REQUEST_WEBHOOK_URL (+ 선택 DISCORD_CLUB_REQUEST_MENTION)
+ *   미설정 시 문의 채널(URL·멘션)로 대체 발송. 둘 다 없으면 비활성화.
  *
  * URL 미설정 시 해당 채널만 disabled. 다른 채널엔 영향 없음.
  */
@@ -43,7 +103,16 @@ export class DiscordNotifierService implements OnModuleInit {
   private readonly logger = new Logger(DiscordNotifierService.name);
   private readonly errorChannel: ChannelConfig;
   private readonly inquiryChannel: ChannelConfig;
+  private readonly clubRequestChannel: ChannelConfig;
   private readonly lastSent = new Map<string, number>();
+  /** 이미 Discord로 보낸 클럽 생성 신청 ID (같은 신청 중복 발송 방지) */
+  private readonly sentClubRequestIds = new Set<number>();
+
+  private static readonly CLUB_DESC_MAX_LEN = 200;
+  private static readonly CLUB_NAME_MAX_LEN = 100;
+  private static readonly REMINDER_LIST_MAX = 10;
+  private static readonly ADMIN_PATH =
+    '앱 > 프로필 > 관리자 도구 > 클럽 생성 신청 관리';
 
   private static readonly DEDUP_WINDOW_MS = 60_000;
   private static readonly MAX_DESCRIPTION_LEN = 1500;
@@ -75,6 +144,107 @@ export class DiscordNotifierService implements OnModuleInit {
         'DISCORD_INQUIRY_WEBHOOK_URL 미설정 — 문의 알림 비활성화',
       );
     }
+
+    const clubUrl = (process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL ?? '').trim();
+    const clubMention = (process.env.DISCORD_CLUB_REQUEST_MENTION ?? '').trim();
+    this.clubRequestChannel = clubUrl
+      ? { url: clubUrl, mention: clubMention }
+      : {
+          url: this.inquiryChannel.url,
+          mention: clubMention || this.inquiryChannel.mention,
+        };
+    if (!this.clubRequestChannel.url) {
+      this.logger.warn(
+        'DISCORD_CLUB_REQUEST_WEBHOOK_URL·DISCORD_INQUIRY_WEBHOOK_URL 미설정 — 클럽 생성 신청 Discord 알림 비활성화',
+      );
+    } else if (!clubUrl) {
+      this.logger.log(
+        'DISCORD_CLUB_REQUEST_WEBHOOK_URL 미설정 — 클럽 생성 신청 알림을 문의 채널로 보냄',
+      );
+    }
+  }
+
+  /** 클럽 생성 신청 Discord 채널 활성 여부 */
+  get clubRequestEnabled(): boolean {
+    return !!this.clubRequestChannel.url;
+  }
+
+  /**
+   * 새 클럽 생성 신청을 Discord로 알린다 (관리자 로그인 상태와 무관한 채널).
+   * - 같은 신청 ID는 프로세스 내 1회만 발송
+   * - 신청자 이메일·UUID·닉네임은 넣지 않는다 (개인정보 최소화)
+   * - 실패해도 throw 하지 않는다
+   */
+  async notifyClubCreationRequest(req: ClubCreationRequestNotice): Promise<void> {
+    if (!this.clubRequestChannel.url) return;
+    if (this.sentClubRequestIds.has(req.id)) return;
+    if (this.sentClubRequestIds.size >= 1000) this.sentClubRequestIds.clear();
+    this.sentClubRequestIds.add(req.id);
+
+    const embed: DiscordEmbed = {
+      title: `🏳️ 새 클럽 생성 신청 #${req.id}`,
+      description: `처리: ${DiscordNotifierService.ADMIN_PATH}`,
+      color: DiscordNotifierService.COLOR_BLUE,
+      fields: [
+        {
+          name: '클럽 이름',
+          value: sanitizeDiscordText(req.name, DiscordNotifierService.CLUB_NAME_MAX_LEN),
+          inline: true,
+        },
+        {
+          name: '활동 지역',
+          value: sanitizeDiscordText(req.activityRegion, 100),
+          inline: true,
+        },
+        {
+          name: '소개',
+          value: sanitizeDiscordText(
+            req.description,
+            DiscordNotifierService.CLUB_DESC_MAX_LEN,
+          ),
+          inline: false,
+        },
+        { name: '신청 시각', value: req.createdAt.toISOString(), inline: false },
+      ],
+      timestamp: new Date().toISOString(),
+    };
+    await this.sendEmbed(this.clubRequestChannel, embed, {
+      withMention: true,
+      restrictMentions: true,
+    });
+  }
+
+  /**
+   * 24시간 넘게 처리되지 않은 클럽 생성 신청 요약 1건을 Discord로 보낸다.
+   * 목록은 최대 10건, 넘으면 "외 N건".
+   * 반환값: 실제로 Discord가 2xx로 받았으면 true, 비활성화·0건·실패면 false (throw 없음).
+   */
+  async notifyClubCreationReminder(
+    items: ClubCreationReminderItem[],
+    now: Date = new Date(),
+  ): Promise<boolean> {
+    if (!this.clubRequestChannel.url || items.length === 0) return false;
+
+    const max = DiscordNotifierService.REMINDER_LIST_MAX;
+    const lines = items
+      .slice(0, max)
+      .map(
+        (it) =>
+          `#${it.id} ${sanitizeDiscordText(it.name, DiscordNotifierService.CLUB_NAME_MAX_LEN)} · ${formatElapsedKo(it.createdAt, now)}`,
+      );
+    if (items.length > max) lines.push(`외 ${items.length - max}건`);
+
+    const embed: DiscordEmbed = {
+      title: `⏰ 미처리 클럽 생성 신청 ${items.length}건 (24시간 경과)`,
+      description: `${lines.join('\n')}\n\n처리: ${DiscordNotifierService.ADMIN_PATH}`,
+      color: DiscordNotifierService.COLOR_ORANGE,
+      fields: [],
+      timestamp: now.toISOString(),
+    };
+    return this.sendEmbed(this.clubRequestChannel, embed, {
+      withMention: true,
+      restrictMentions: true,
+    });
   }
 
   /**
@@ -185,14 +355,22 @@ export class DiscordNotifierService implements OnModuleInit {
   /**
    * 공통 webhook 발송 헬퍼. 멘션 포함 여부는 호출자가 결정.
    * 호출 실패는 warn으로 흘려보내고 throw 금지(재귀 방지).
+   * 반환값: 2xx 응답이면 true, 그 외(응답 오류·네트워크 실패)는 false.
    */
   private async sendEmbed(
     channel: ChannelConfig,
     embed: DiscordEmbed,
-    opts: { withMention: boolean },
-  ): Promise<void> {
+    opts: { withMention: boolean; restrictMentions?: boolean },
+  ): Promise<boolean> {
     const payload: Record<string, unknown> = { embeds: [embed] };
-    if (opts.withMention && channel.mention) {
+    if (opts.restrictMentions) {
+      // 사용자 입력이 섞이는 채널: 설정된 멘션 ID만 허용, @everyone/@here 차단
+      const ids = opts.withMention && channel.mention
+        ? parseMentionIds(channel.mention)
+        : { users: [], roles: [] };
+      if (opts.withMention && channel.mention) payload.content = channel.mention;
+      payload.allowed_mentions = { parse: [], users: ids.users, roles: ids.roles };
+    } else if (opts.withMention && channel.mention) {
       payload.content = channel.mention;
       payload.allowed_mentions = { parse: ['users', 'roles', 'everyone'] };
     }
@@ -206,11 +384,14 @@ export class DiscordNotifierService implements OnModuleInit {
         this.logger.warn(
           `Discord webhook 응답 오류: ${res.status} ${res.statusText}`,
         );
+        return false;
       }
+      return true;
     } catch (err) {
       this.logger.warn(
         `Discord webhook 전송 실패 (무시): ${(err as Error).message}`,
       );
+      return false;
     }
   }
 }

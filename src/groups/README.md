@@ -192,6 +192,23 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 
 체험판 만료 알림 스케줄러. 알림 수신자: OWNER.
 
+### 클럽 생성 신청 관리자 알림 (#123)
+
+관리자 앱 로그인이 풀리면(JWT 7일 만료) FCM 토큰이 익명으로 재바인딩되어 푸시가 가지 않는다. 그래서 로그인과 무관한 Discord 채널을 함께 쓴다.
+- **신청 접수 시** (`GroupsService.createCreationRequest`): 알림함+FCM(`CLUB_CREATION_REQUEST`)과 Discord embed를 보낸다. 두 채널 모두 실패해도 신청은 201로 성공(warn 로그만).
+- Discord 메시지에는 신청 #id·클럽 이름·지역·소개(200자)·신청 시각만 넣는다. 신청자 이메일·UUID·닉네임은 넣지 않는다. 사용자 입력은 멘션 무력화·마크다운 이스케이프, `allowed_mentions`는 설정된 멘션 ID로만 제한.
+- 환경변수: `DISCORD_CLUB_REQUEST_WEBHOOK_URL`(없으면 `DISCORD_INQUIRY_WEBHOOK_URL`로 대체), `DISCORD_CLUB_REQUEST_MENTION`(예 `<@사용자ID>`, 없으면 대체 채널 멘션).
+
+### CreationRequestReminderService (`creation-request-reminder.service.ts`)
+
+미처리 클럽 생성 신청 재알림. **매시 정각** 실행.
+- 대상: `pending` AND `created_at ≤ now-24h` AND (`admin_reminded_at` IS NULL OR `≤ now-24h`).
+- **먼저 선점, 그다음 발송.** 후보마다 조건부 UPDATE(`status=pending AND admin_reminded_at 조건 그대로`)로 `admin_reminded_at = now`를 선점하고, `affected=1`인 건만 보낸다. 인스턴스가 여럿이거나 배포 중 두 프로세스가 겹쳐도 InnoDB 행 잠금으로 한 쪽만 선점에 성공해 중복 발송이 없다. 조회 직후 승인·반려된 건도 선점에서 걸러진다.
+- 선점한 건으로 Discord 요약 1건(최대 10건 + "외 N건") + 관리자 알림 1건. 같은 건은 하루 최대 1회.
+- Discord(실패·비활성)와 알림함 저장이 **둘 다** 실패하면 선점을 원래 값으로 되돌려 다음 정시에 재시도한다. 한쪽이라도 성공하면 선점을 유지한다(Discord 장애 동안 알림함이 매시간 쌓이는 것 방지).
+- 한계: 선점과 발송 사이에 프로세스가 죽으면 그 건의 재알림은 다음 24시간 주기로 밀린다(접수 시점 알림은 이미 나갔고 관리자 목록에는 남음). 즉 재알림은 "최대 1회(at-most-once) + 전송 실패 시 재시도" 정책이다.
+- 신청 상태는 바꾸지 않는다(자동 승인·반려 없음). 실패 시 에러 채널(`notifyError`, source=cron) 보고.
+
 ### ClubEventReminderService (`club-event-reminder.service.ts`)
 
 정기전 사전 알림 스케줄러. **10분마다**(`@Cron('0 */10 * * * *')`) 실행.
@@ -212,6 +229,7 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `1803000000000-AddClubEventReminder.ts` | `club_events.reminder_sent` 추가 + `notifications.type` enum에 `club_event_reminder` 확장 |
 | `1804000000000-AddTeamBetMode.ts` | `game_rooms.team_mode`/`team_count` + `game_room_participants.team_no` (내기 팀전) |
 | `1805000000000-AddInviteCodeToGroups.ts` | `groups.invite_code VARCHAR(12) NULL` + `UQ_groups_invite_code` 유니크 인덱스 (초대 코드) |
+| `1806000000000-AddAdminRemindedAtToCreationRequests.ts` | `group_creation_requests.admin_reminded_at DATETIME(6) NULL` (미처리 신청 재알림 기록, #123) |
 
 > `migrationsRun: true` 설정으로 서버 기동 시 자동 적용됨. **배포 전 DB 백업 필수.**
 

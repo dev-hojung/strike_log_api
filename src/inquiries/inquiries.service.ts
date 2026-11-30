@@ -20,6 +20,19 @@ const CATEGORY_LABELS: Record<InquiryCategory, string> = {
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/**
+ * 외부(Discord)로 나가는 계정 이메일을 가린다. 예: "bowler@gmail.com" → "bo***@gmail.com".
+ * 원본이 필요하면 운영자가 user_id로 DB에서 조회한다. (개인정보 최소화, 처리방침 고지 사항)
+ */
+export function maskEmail(email?: string | null): string {
+  if (!email) return '(unknown)';
+  const at = email.indexOf('@');
+  if (at <= 0) return '***';
+  const local = email.slice(0, at);
+  const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${visible}***${email.slice(at)}`;
+}
+
 @Injectable()
 export class InquiriesService {
   constructor(
@@ -54,7 +67,7 @@ export class InquiriesService {
     });
     const saved = await this.inquiryRepository.save(inquiry);
 
-    // 알림에 닉네임·이메일을 담기 위해 user 조회. 조회 실패해도 알림은 보냄.
+    // 알림에 닉네임·가린 이메일을 담기 위해 user 조회. 조회 실패해도 알림은 보냄.
     const user = await this.userRepository.findOne({ where: { id: userId } });
 
     const categoryLabel = CATEGORY_LABELS[dto.category];
@@ -64,7 +77,7 @@ export class InquiriesService {
       fields: [
         { name: 'user_id', value: userId },
         { name: 'nickname', value: user?.nickname ?? '(unknown)' },
-        { name: 'email', value: user?.email ?? '(unknown)' },
+        { name: 'email', value: maskEmail(user?.email) },
         { name: 'contact_email', value: dto.contact_email ?? '(미입력)' },
         { name: 'category', value: dto.category },
       ],

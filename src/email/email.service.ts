@@ -1,16 +1,26 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomInt } from 'crypto';
-import { Repository } from 'typeorm';
+import { LessThan, Repository } from 'typeorm';
 import { Resend } from 'resend';
 import { EmailAuth } from './entities/email-auth.entity';
 
 /** 같은 이메일로 OTP를 재발송할 수 있기까지의 최소 간격(ms). IP 우회 공격에도 한 메일함 폭탄을 차단. */
 const OTP_RESEND_COOLDOWN_MS = 60_000;
 
+/**
+ * 인증 기록 보관 기간(ms). 이 시간이 지난 email_auth 행은 인증 여부와 관계없이 삭제한다.
+ * OTP 유효기간(5분)·재발송 쿨다운(60초)보다 충분히 길어야 한다.
+ * 개인정보처리방침은 "인증 기록은 생성 후 24시간 이내 삭제"라고 고지한다.
+ * (보관 1시간 + 매시간 cron = 최대 약 2시간) 이 값을 늘리면 방침도 함께 갱신할 것.
+ */
+export const EMAIL_AUTH_RETENTION_MS = 60 * 60 * 1000;
+
 @Injectable()
 export class EmailService {
+  private readonly logger = new Logger(EmailService.name);
   private resend: Resend;
 
   constructor(
@@ -170,5 +180,28 @@ export class EmailService {
       .andWhere('created_at >= :since', { since: fiveMinAgo })
       .execute();
     return (result.affected ?? 0) > 0;
+  }
+
+  /**
+   * 보관 기간(EMAIL_AUTH_RETENTION_MS)이 지난 인증 기록을 매시간 삭제한다.
+   * 인증 완료 기록은 이후 어디서도 조회하지 않으므로(가입 API는 is_verified를 보지 않음) 지워도 된다.
+   */
+  @Cron(CronExpression.EVERY_HOUR)
+  async purgeOldAuthRecords(): Promise<number> {
+    try {
+      const cutoff = new Date(Date.now() - EMAIL_AUTH_RETENTION_MS);
+      const result = await this.emailAuthRepository.delete({
+        created_at: LessThan(cutoff),
+      });
+      const affected = result.affected ?? 0;
+      if (affected > 0) {
+        this.logger.log(`[purgeOldAuthRecords] ${affected}건 삭제`);
+      }
+      return affected;
+    } catch (err) {
+      const error = err as Error;
+      this.logger.error(`[purgeOldAuthRecords] cron failed: ${error.message}`, error.stack);
+      return 0;
+    }
   }
 }

@@ -76,6 +76,13 @@ export class GroupCreationRequest {
   @Column({ type: 'int', nullable: true })
   approved_group_id: number | null;
 
+  /**
+   * 미처리(PENDING) 신청 재알림을 마지막으로 보낸 시각 (#123).
+   * 재알림 cron이 같은 건을 24시간에 최대 1회만 보내도록 사용한다.
+   */
+  @Column({ type: 'datetime', precision: 6, nullable: true })
+  admin_reminded_at: Date | null;
+
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'requester_id' })
   requester: User;

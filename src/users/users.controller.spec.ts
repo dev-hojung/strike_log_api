@@ -44,11 +44,37 @@ describe('UsersController', () => {
       mockUsersService.signup.mockResolvedValue(result);
 
       expect(await controller.signup(signupDto)).toEqual(result);
+      // 헤더 없음(옛 앱) → 레거시 발급
       expect(service.signup).toHaveBeenCalledWith(
         signupDto.email,
         signupDto.password,
         signupDto.nickname,
+        { authV2: false, platform: null },
       );
+    });
+
+    it('X-Auth-Version: 2 이면 v2 발급 옵션을 넘긴다 (#124)', async () => {
+      mockUsersService.signup.mockResolvedValue({});
+      await controller.signup(
+        { email: 'a@b.c', password: 'password123' },
+        '2',
+        'android',
+      );
+      expect(service.signup).toHaveBeenLastCalledWith('a@b.c', 'password123', undefined, {
+        authV2: true,
+        platform: 'android',
+      });
+    });
+  });
+
+  describe('login (#124)', () => {
+    it('헤더 없으면 레거시, 2면 v2', async () => {
+      const login = jest.fn().mockResolvedValue({});
+      (mockUsersService as Record<string, jest.Mock>).login = login;
+      await controller.login({ email: 'a@b.c', password: 'x' } as never);
+      expect(login).toHaveBeenLastCalledWith('a@b.c', 'x', { authV2: false, platform: null });
+      await controller.login({ email: 'a@b.c', password: 'x' } as never, '2', 'IOS');
+      expect(login).toHaveBeenLastCalledWith('a@b.c', 'x', { authV2: true, platform: 'ios' });
     });
   });
 

@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { GroupsService } from './groups.service';
 import { GroupsController } from './groups.controller';
 import { TrialReminderService } from './trial-reminder.service';
+import { CreationRequestReminderService } from './creation-request-reminder.service';
 import { ClubEventReminderService } from './club-event-reminder.service';
 import { ClubEventsService } from './club-events.service';
 import { Group } from './entities/group.entity';
@@ -38,6 +39,7 @@ import { ClubAccessGuard } from '../auth/club-access.guard';
   providers: [
     GroupsService,
     TrialReminderService,
+    CreationRequestReminderService,
     ClubEventReminderService,
     ClubEventsService,
     ClubAccessGuard,

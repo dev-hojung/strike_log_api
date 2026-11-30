@@ -4,6 +4,7 @@ import {
   CreationRejectReason,
   CreationRequestStatus,
 } from './entities/group-creation-request.entity';
+import { NotificationType } from '../notifications/entities/notification.entity';
 
 /**
  * #123: 클럽 생성 신청 접수 시 관리자 알림 격리 + Discord 알림.
@@ -101,5 +102,63 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
     await expect(service.listCreationRequestsForAdmin('user-uuid')).rejects.toBeInstanceOf(
       ForbiddenException,
     );
+  });
+
+  describe('AC-16: 승인·반려 시 신청자 알림 회귀', () => {
+    const pendingRequest = () => ({
+      id: 7,
+      requester_id: 'user-uuid',
+      name: '스트라이크 클럽',
+      description: '소개',
+      activity_region: '서울 강남구',
+      cover_image_url: null,
+      status: CreationRequestStatus.PENDING,
+    });
+
+    it('AC-16: 관리자가 승인하면 신청자에게 CLUB_CREATION_APPROVED 알림 1회', async () => {
+      creationRepo.findOne.mockResolvedValueOnce(pendingRequest());
+      // 승인 경로의 그룹 생성은 범위 밖이므로 목으로 대체한다.
+      const createGroup = jest
+        .spyOn(service, 'createGroup')
+        .mockResolvedValue({ id: 99 } as never);
+
+      const result = await service.approveCreationRequest(7, 'admin-uuid');
+
+      expect(createGroup).toHaveBeenCalledWith(
+        'user-uuid',
+        expect.objectContaining({ name: '스트라이크 클럽' }),
+      );
+      expect(result.request.status).toBe(CreationRequestStatus.APPROVED);
+      expect(notifications.create).toHaveBeenCalledTimes(1);
+      expect(notifications.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-uuid',
+          type: NotificationType.CLUB_CREATION_APPROVED,
+          targetId: '99',
+          actorId: 'admin-uuid',
+        }),
+      );
+    });
+
+    it('AC-16: 관리자가 반려하면 신청자에게 CLUB_CREATION_REJECTED 알림 1회', async () => {
+      creationRepo.findOne.mockResolvedValueOnce(pendingRequest());
+
+      const result = await service.rejectCreationRequest(
+        7,
+        'admin-uuid',
+        CreationRejectReason.OTHER,
+      );
+
+      expect(result.status).toBe(CreationRequestStatus.REJECTED);
+      expect(notifications.create).toHaveBeenCalledTimes(1);
+      expect(notifications.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-uuid',
+          type: NotificationType.CLUB_CREATION_REJECTED,
+          targetId: '7',
+          actorId: 'admin-uuid',
+        }),
+      );
+    });
   });
 });

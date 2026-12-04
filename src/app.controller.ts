@@ -1,7 +1,12 @@
-import { Controller, Get, Header } from '@nestjs/common';
+import { Controller, Get, Header, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { AppService } from './app.service';
 import { Public } from './auth/public.decorator';
-import { PRIVACY_POLICY_HTML } from './legal/privacy-policy.html';
+import {
+  isPrivacyRedirectEnabled,
+  PRIVACY_POLICY_HTML,
+  PRIVACY_POLICY_URL,
+} from './legal/privacy-policy.html';
 
 @Controller()
 export class AppController {
@@ -14,14 +19,21 @@ export class AppController {
   }
 
   /**
-   * 개인정보처리방침 공개 페이지. Play Store가 요구하는 공개 URL.
-   * Flutter 앱의 PrivacyPolicyPage와 동일 내용을 유지한다.
+   * 개인정보처리방침 공개 URL (#132).
+   * 기준 문서는 app-policies(`PRIVACY_POLICY_URL`)다. 스위치
+   * `PRIVACY_POLICY_REDIRECT=true`면 302로 넘기고, 꺼져 있으면 과도기용 HTML을 반환한다.
    */
   @Public()
   @Get('privacy')
-  @Header('Content-Type', 'text/html; charset=utf-8')
-  privacy(): string {
-    return PRIVACY_POLICY_HTML;
+  privacy(@Res() res: Response): void {
+    if (isPrivacyRedirectEnabled()) {
+      res.redirect(302, PRIVACY_POLICY_URL);
+      return;
+    }
+    res
+      .status(200)
+      .set('Content-Type', 'text/html; charset=utf-8')
+      .send(PRIVACY_POLICY_HTML);
   }
 
   /**

@@ -1,10 +1,26 @@
 /**
- * 개인정보처리방침 공개 HTML.
+ * 개인정보처리방침 (#132).
  *
- * Play Store는 공개 접근 가능한 URL을 요구하므로 백엔드가 `GET /privacy`로 서빙한다.
- * Flutter 앱의 PrivacyPolicyPage(`lib/features/legal/.../privacy_policy_page.dart`)와
- * 동일한 내용을 유지해야 한다. 내용 변경 시 양쪽을 함께 갱신할 것.
+ * 기준 문서는 app-policies 저장소(GitHub Pages)의 `PRIVACY_POLICY_URL` 하나다.
+ * 방침 내용은 그곳에서만 고친다. 앱 PrivacyPolicyPage도 이 URL로 연결한다.
+ *
+ * `GET /privacy`:
+ * - `PRIVACY_POLICY_REDIRECT=true`면 `PRIVACY_POLICY_URL`로 302 리다이렉트.
+ * - 꺼져 있으면(기본) 아래 `PRIVACY_POLICY_HTML`을 그대로 반환한다.
+ *   이 HTML과 날짜 상수는 기준 문서 게시 전 과도기용이다. 더 이상 고치지 않고,
+ *   스위치를 켜고 안정화한 뒤 삭제한다.
  */
+export const PRIVACY_POLICY_URL =
+  'https://dev-hojung.github.io/app-policies/strike-log/privacy/';
+
+/** 운영 환경변수 스위치. 정확히 'true'일 때만 켜진다. */
+export function isPrivacyRedirectEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (env.PRIVACY_POLICY_REDIRECT ?? '').trim().toLowerCase() === 'true';
+}
+
+/** 과도기용 HTML의 시행일 (기준 문서 게시 후 HTML과 함께 삭제). */
 export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-05-22';
 
 export const PRIVACY_POLICY_HTML = `<!DOCTYPE html>

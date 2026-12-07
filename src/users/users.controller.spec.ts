@@ -50,6 +50,19 @@ describe('UsersController', () => {
         signupDto.password,
         signupDto.nickname,
         { authV2: false, platform: null },
+        undefined, // code 없음(구버전 앱)
+      );
+    });
+
+    it('본문의 code를 서비스로 넘긴다 (#171)', async () => {
+      mockUsersService.signup.mockResolvedValue({});
+      await controller.signup({ email: 'a@b.c', password: 'password123', code: '123456' });
+      expect(service.signup).toHaveBeenLastCalledWith(
+        'a@b.c',
+        'password123',
+        undefined,
+        { authV2: false, platform: null },
+        '123456',
       );
     });
 
@@ -60,10 +73,13 @@ describe('UsersController', () => {
         '2',
         'android',
       );
-      expect(service.signup).toHaveBeenLastCalledWith('a@b.c', 'password123', undefined, {
-        authV2: true,
-        platform: 'android',
-      });
+      expect(service.signup).toHaveBeenLastCalledWith(
+        'a@b.c',
+        'password123',
+        undefined,
+        { authV2: true, platform: 'android' },
+        undefined,
+      );
     });
   });
 
@@ -89,7 +105,14 @@ describe('UsersController', () => {
       mockUsersService.getProfile.mockResolvedValue(result);
 
       const res = await controller.getProfile(userId, authedUser);
-      expect(res).toEqual({ ...result, is_platform_admin: false });
+      // 클럽 체험 필드가 응답에 추가됐다(체험 시작 전이면 not_started).
+      expect(res).toEqual({
+        ...result,
+        is_platform_admin: false,
+        club_trial_started_at: undefined,
+        club_trial_expires_at: undefined,
+        club_trial_status: 'not_started',
+      });
       expect(service.getProfile).toHaveBeenCalledWith(userId);
     });
   });

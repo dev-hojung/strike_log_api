@@ -56,6 +56,14 @@ export class UsersController {
         email: { type: 'string', example: 'user@example.com' },
         password: { type: 'string', example: 'password123' },
         nickname: { type: 'string', example: '볼링왕' },
+        code: {
+          type: 'string',
+          example: '123456',
+          description:
+            '#171: /email/verify-otp에 보낸 것과 같은 OTP. 서버가 verified 기록(생성 30분 이내)과 맞춰 1회 소비한다. ' +
+            '없으면 SIGNUP_OTP_MODE=compat일 때만 verified 기록으로 대신 확인(구버전 앱), strict면 400. ' +
+            '인증 실패는 400 {code:"EMAIL_NOT_VERIFIED"}, 이미 가입된 이메일은 400 검사 뒤 409 {code:"EMAIL_ALREADY_REGISTERED"}.',
+        },
       },
     },
   })
@@ -64,14 +72,20 @@ export class UsersController {
   @Public()
   @Post('signup')
   async signup(
-    @Body() body: { email: string; password?: string; nickname?: string },
+    @Body() body: { email: string; password?: string; nickname?: string; code?: string },
     @Headers(AUTH_VERSION_HEADER) authVersion?: string,
     @Headers(CLIENT_PLATFORM_HEADER) platform?: string,
   ) {
-    return this.usersService.signup(body.email, body.password, body.nickname, {
-      authV2: isAuthV2(authVersion),
-      platform: normalizePlatform(platform),
-    });
+    return this.usersService.signup(
+      body.email,
+      body.password,
+      body.nickname,
+      {
+        authV2: isAuthV2(authVersion),
+        platform: normalizePlatform(platform),
+      },
+      body.code,
+    );
   }
 
 

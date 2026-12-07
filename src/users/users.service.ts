@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -21,6 +22,21 @@ import { AuthSessionService } from '../auth/auth-session.service';
 import { AuthSession } from '../auth/entities/auth-session.entity';
 import { EmailService } from '../email/email.service';
 import { EmailAuth } from '../email/entities/email-auth.entity';
+import { normalizeEmail } from '../common/normalize-email';
+import { maskEmail } from '../inquiries/inquiries.service';
+import { normalizeSignupCode, resolveSignupOtpMode } from './signup-otp-mode';
+
+/** 가입 409 응답의 `code`. 앱이 이 값으로 "이미 가입된 이메일" 안내를 띄운다. (#170) */
+export const EMAIL_ALREADY_REGISTERED = 'EMAIL_ALREADY_REGISTERED';
+
+/**
+ * 가입 400 응답의 `code`. 이메일 OTP 인증이 없거나·틀렸거나·만료됐거나·이미 쓰였을 때. (#171)
+ * 원인을 구분하지 않고 같은 응답을 준다. 앱은 이 값을 받으면 인증 단계로 되돌린다.
+ */
+export const EMAIL_NOT_VERIFIED = 'EMAIL_NOT_VERIFIED';
+
+/** 가입 성공 경로 관측용 (#171). strict 전환 판단 근거(legacy_verified 비율). */
+type SignupOtpPath = 'code' | 'legacy_verified';
 
 /** 로그인·가입 응답 형식 선택 (#124) */
 export interface IssueTokenOptions {
@@ -32,6 +48,8 @@ export interface IssueTokenOptions {
 
 @Injectable()
 export class UsersService {
+  private readonly logger = new Logger(UsersService.name);
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
@@ -67,10 +85,14 @@ export class UsersService {
   /**
    * 이메일과 비밀번호를 사용하여 회원가입을 진행합니다.
    *
-   * @param email 사용자 이메일
-   * @param password 평문 비밀번호 (해싱 전)
-   * @param nickname 선택적 닉네임
-   * @returns 생성된 사용자 정보
+   * #171: 이메일 OTP 인증을 서버에서 확인한다. 검사 순서는 고정이다(이메일 열거 방지).
+   *   1) 입력 검증(400) → 2) OTP 소비(실패 시 400 EMAIL_NOT_VERIFIED)
+   *   → 3) 가입 여부(409 EMAIL_ALREADY_REGISTERED) → 4) 생성
+   * 409는 메일함 소유를 증명한 사람에게만 보인다.
+   * OTP 소비와 users INSERT는 한 트랜잭션이다. INSERT가 실패하면 OTP도 되살아나 같은 code로 다시 시도할 수 있다.
+   *
+   * @param code 앱이 verify-otp에 보낸 것과 같은 OTP. 구버전 앱은 보내지 않는다(SIGNUP_OTP_MODE 참고).
+   * @throws BadRequestException 입력 오류, 또는 EMAIL_NOT_VERIFIED
    * @throws ConflictException 이미 존재하는 이메일일 경우 발생
    */
   async signup(
@@ -78,6 +100,7 @@ export class UsersService {
     password?: string,
     nickname?: string,
     opts: IssueTokenOptions = {},
+    code?: unknown,
   ) {
     // 비밀번호 필수. 빈 문자열도 허용 안 함 — 이전 구현은 password 누락 시 NULL로 저장되어
     // 이후 어떤 비밀번호로도 로그인 통과되는 버그가 있었음 (login 수정으로 차단됐지만
@@ -85,34 +108,91 @@ export class UsersService {
     if (!password || password.length < 8) {
       throw new BadRequestException('비밀번호는 8자 이상이어야 합니다.');
     }
+    if (!email || typeof email !== 'string') {
+      throw new BadRequestException('이메일을 입력해주세요.');
+    }
+    email = normalizeEmail(email);
 
-    const existingUser = await this.userRepository.findOne({
-      where: { email },
-    });
-    if (existingUser) {
-      throw new ConflictException('이미 가입된 이메일입니다.');
+    const otpCode = normalizeSignupCode(code);
+    const path: SignupOtpPath = otpCode === null ? 'legacy_verified' : 'code';
+    if (otpCode === null && resolveSignupOtpMode() === 'strict') {
+      throw this.emailNotVerified(path, 'strict_no_code');
     }
 
-    const id = randomUUID();
+    // 해시는 트랜잭션 밖에서 미리 한다(잠금 시간을 줄이기 위해).
     const salt = await bcrypt.genSalt();
     const hashedPassword = await bcrypt.hash(password, salt);
-
     const user = this.userRepository.create({
-      id,
+      id: randomUUID(),
       email,
       password: hashedPassword,
       nickname: nickname || email.split('@')[0], // 닉네임 미입력 시 이메일 아이디 사용
     });
 
+    // 'taken'은 throw하지 않고 반환해 커밋한다 → 409여도 OTP는 소비된 상태로 남는다(PRD D3).
+    // users 저장의 중복 키(동시 가입)는 throw → 롤백되어 OTP가 되살아난다.
+    let outcome: 'not_verified' | 'taken' | User;
     try {
-      const saved = await this.userRepository.save(user);
-      return await this.issueToken(saved, opts);
+      outcome = await this.dataSource.transaction(async (manager) => {
+        const consumed = await this.emailService.consumeVerifiedOtp(email, otpCode, {
+          manager,
+        });
+        if (!consumed) return 'not_verified' as const;
+        const existing = await manager.findOne(User, { where: { email } });
+        if (existing) return 'taken' as const;
+        return manager.save(User, user);
+      });
     } catch (e: any) {
+      // #170: 중복 키 변환(409)은 users 저장에만 적용한다. 세션 생성은 이 블록 밖이다.
       if (e?.code === 'ER_DUP_ENTRY' || e?.errno === 1062) {
-        throw new ConflictException('이미 가입된 이메일입니다.');
+        throw this.emailTaken(email, 'duplicate_key');
       }
       throw e;
     }
+    if (outcome === 'not_verified') {
+      throw this.emailNotVerified(path, 'no_verified_otp');
+    }
+    if (outcome === 'taken') {
+      throw this.emailTaken(email, 'precheck');
+    }
+    const saved = outcome;
+
+    try {
+      const result = await this.issueToken(saved, opts);
+      // 이메일 원문은 남기지 않는다(#170 S4). strict 전환 판단용 관측 로그 (#171 S7).
+      this.logger.log(`signup ok signup_otp_path=${path}`);
+      return result;
+    } catch (e) {
+      // 토큰·세션 발급이 실패하면 방금 만든 계정을 되돌린다.
+      // 사용자는 오류를 보고 다시 시도하는데, 계정이 남아 있으면 그 재시도가 409가 된다.
+      // (OTP는 이미 커밋돼 소비됐으므로 재시도는 인증부터 다시 해야 한다 — 알려진 한계, #171)
+      await this.userRepository.delete({ id: saved.id }).catch((err) => {
+        this.logger.error(
+          `signup rollback failed user=${saved.id}: ${(err as Error)?.message}`,
+        );
+      });
+      throw e;
+    }
+  }
+
+  /** 가입 400 EMAIL_NOT_VERIFIED. 원인과 관계없이 같은 응답을 준다. 로그에는 이메일을 남기지 않는다. (#171) */
+  private emailNotVerified(path: SignupOtpPath, reason: 'strict_no_code' | 'no_verified_otp') {
+    this.logger.warn(`signup rejected ${EMAIL_NOT_VERIFIED} (${reason}) signup_otp_path=${path}`);
+    return new BadRequestException({
+      statusCode: 400,
+      code: EMAIL_NOT_VERIFIED,
+      message: '이메일 인증이 만료되었거나 완료되지 않았습니다. 인증을 다시 진행해 주세요.',
+    });
+  }
+
+  /** 가입 409 응답. 앱은 `code`로 분기한다. 로그에는 이메일을 가려서 남긴다. (#170) */
+  private emailTaken(email: string, reason: 'precheck' | 'duplicate_key') {
+    this.logger.warn(`signup conflict (${reason}) email=${maskEmail(email)}`);
+    return new ConflictException({
+      statusCode: 409,
+      code: EMAIL_ALREADY_REGISTERED,
+      message: '이미 가입된 이메일입니다.',
+    });
   }
 
   /**
@@ -126,6 +206,7 @@ export class UsersService {
    * (이전 구현은 user.password가 NULL이면 어떤 비밀번호든 통과되는 버그가 있었음)
    */
   async login(email: string, password?: string, opts: IssueTokenOptions = {}) {
+    email = normalizeEmail(email);
     // password 컬럼은 엔티티에 select: false로 선언돼 있어 findOne 기본 SELECT에서 빠진다.
     // 검증을 위해 명시적으로 가져온다.
     const user = await this.userRepository
@@ -207,7 +288,9 @@ export class UsersService {
    * 이메일 OTP 검증 후 비밀번호 재설정 (forgot-password 플로우).
    *
    * 보안 고려:
-   *   - OTP는 EmailService.consumeOtp가 1회성으로 소비 (재사용 방지)
+   *   - OTP는 EmailService.consumeVerifiedOtp가 1회성으로 소비 (재사용 방지)
+   *   - #171: verify-otp를 통과한(is_verified) 기록만, 생성 30분 이내만 소비한다.
+   *     verify를 건너뛰고 reset으로 코드를 추측하는 경로를 막는다(오답 제한은 verify-otp에 있음).
    *   - 사용자 존재 누설 방지를 위해 모든 실패는 동일한 401 메시지로 반환
    *   - newPassword 8자 이상 강제
    *
@@ -225,8 +308,9 @@ export class UsersService {
     if (!email || !code) {
       throw new BadRequestException('인증번호가 일치하지 않거나 만료되었습니다.');
     }
+    email = normalizeEmail(email);
 
-    const consumed = await this.emailService.consumeOtp(email, code);
+    const consumed = await this.emailService.consumeVerifiedOtp(email, String(code).trim());
     if (!consumed) {
       throw new UnauthorizedException('인증번호가 일치하지 않거나 만료되었습니다.');
     }

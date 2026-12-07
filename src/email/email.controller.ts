@@ -3,6 +3,7 @@ import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiBody } from '@nestjs/swagger';
 import { EmailService } from './email.service';
 import { Public } from '../auth/public.decorator';
+import { normalizeEmail } from '../common/normalize-email';
 
 /**
  * 회원가입·비밀번호 재설정 플로우에서 쓰이므로 전부 인증 없이 호출 가능.
@@ -34,7 +35,7 @@ export class EmailController {
       throw new BadRequestException('이메일이 필요합니다.');
     }
     const purpose = body.purpose === 'reset' ? 'reset' : 'signup';
-    await this.emailService.sendOtp(body.email, purpose);
+    await this.emailService.sendOtp(normalizeEmail(body.email), purpose);
     return { success: true, message: '인증번호가 발송되었습니다.' };
   }
 
@@ -58,7 +59,7 @@ export class EmailController {
     if (!email || !code) {
       throw new BadRequestException('이메일과 인증번호가 필요합니다.');
     }
-    const isValid = await this.emailService.verifyOtp(email, code);
+    const isValid = await this.emailService.verifyOtp(normalizeEmail(email), code);
     if (!isValid) {
       throw new BadRequestException('인증번호가 일치하지 않거나 만료되었습니다.');
     }

@@ -10,7 +10,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
 import { randomInt } from 'crypto';
 import { Group, SubscriptionStatus } from './entities/group.entity';
 import { GroupMember, GroupRole, GROUP_ROLE_RANK } from './entities/group-member.entity';
@@ -54,6 +54,71 @@ export class GroupsService implements OnModuleInit {
 
   private readonly logger = new Logger(GroupsService.name);
 
+  /**
+   * 1인 1클럽 정책 검사용: 사용자가 어느 클럽이든 소속돼 있는지 (#169).
+   */
+  private async hasAnyMembership(userId: string): Promise<boolean> {
+    const membership = await this.groupMemberRepository.findOne({
+      where: { user_id: userId },
+    });
+    return !!membership;
+  }
+
+  /**
+   * 1인 1클럽 동시성 보호 (#169 QA): 멤버십을 새로 만드는 구간을 사용자 단위로 직렬화한다.
+   *
+   * 트랜잭션 안에서 `users` row를 `SELECT … FOR UPDATE`로 잠근 뒤 `work`를 실행한다.
+   * 같은 사용자에 대한 생성 승인·가입 승인·초대 코드 가입이 동시에 들어와도
+   * 두 번째 요청은 첫 번째 커밋 뒤에 소속 검사를 하므로 409로 막힌다.
+   * (MySQL REPEATABLE READ: 스냅샷은 잠금 획득 뒤 첫 일반 SELECT 시점에 만들어진다.)
+   *
+   * 주의: `work` 안에서는 다른 커넥션으로 같은 users row를 수정하는 호출
+   * (예: usersService.ensureClubTrialStarted)을 하면 잠금 대기에 걸린다 → 커밋 뒤에 호출한다.
+   */
+  private async withMembershipLock<T>(
+    userId: string,
+    work: (manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    return this.groupMemberRepository.manager.transaction(async (manager) => {
+      await manager.findOne(User, {
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      return work(manager);
+    });
+  }
+
+  /** 트랜잭션 안 소속 검사 (#169 QA). */
+  private async hasAnyMembershipTx(manager: EntityManager, userId: string): Promise<boolean> {
+    const membership = await manager.findOne(GroupMember, { where: { user_id: userId } });
+    return !!membership;
+  }
+
+  /**
+   * 멤버 row 저장. 유니크 충돌(ER_DUP_ENTRY)은 정책 409 문구로 바꾼다 (#169 QA).
+   * 현재는 PK(group_id, user_id) 충돌만 해당하고, `group_members.user_id` 유니크 제약이
+   * 추가되면(대표 확인 필요) 잠금을 거치지 않은 경로의 다중 소속도 같은 409로 막힌다.
+   */
+  private async insertMemberOrConflict(
+    manager: EntityManager,
+    member: GroupMember,
+    conflictMessage: string,
+  ): Promise<void> {
+    try {
+      await manager.save(GroupMember, member);
+    } catch (e: unknown) {
+      const err = e as { code?: string; errno?: number; driverError?: { code?: string } } | null;
+      if (
+        err?.code === 'ER_DUP_ENTRY' ||
+        err?.errno === 1062 ||
+        err?.driverError?.code === 'ER_DUP_ENTRY'
+      ) {
+        throw new ConflictException(conflictMessage);
+      }
+      throw e;
+    }
+  }
+
   // ---------- 클럽 생성 신청 플로우 ----------
 
   /**
@@ -69,6 +134,14 @@ export class GroupsService implements OnModuleInit {
     const trimmedName = params.name?.trim();
     if (!trimmedName) {
       throw new BadRequestException('클럽 이름이 필요합니다.');
+    }
+
+    // 1인 1클럽 정책 (#169): 이미 소속 클럽이 있으면 신청 자체를 막는다.
+    // PENDING 중복 검사보다 먼저 두어 가장 근본적인 사유를 보여 준다.
+    if (await this.hasAnyMembership(params.requester_id)) {
+      throw new ConflictException(
+        '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
+      );
     }
 
     // 동일 유저가 PENDING 상태로 이미 신청한 건이 있으면 차단
@@ -199,16 +272,40 @@ export class GroupsService implements OnModuleInit {
       throw new BadRequestException('이미 처리된 신청입니다.');
     }
 
-    const group = await this.createGroup(req.requester_id, {
-      name: req.name,
-      description: req.description ?? undefined,
-      activity_region: req.activity_region,
-      cover_image_url: req.cover_image_url ?? undefined,
+    // 1인 1클럽 정책 (#169): 신청 후 승인 전에 다른 클럽에 가입한 경우를 막는다.
+    // 신청은 PENDING 그대로 두고, 관리자가 기존 반려 기능으로 정리한다.
+    // 동시 승인 대비로 신청자 잠금 트랜잭션 안에서 검사 → 클럽·OWNER·신청 상태를 한 번에 커밋한다.
+    const F2_CONFLICT =
+      '신청자가 이미 다른 클럽에 가입되어 있어 승인할 수 없습니다. 신청을 반려해주세요.';
+    const group = await this.withMembershipLock(req.requester_id, async (manager) => {
+      if (await this.hasAnyMembershipTx(manager, req.requester_id)) {
+        throw new ConflictException(F2_CONFLICT);
+      }
+      const created = this.buildGroupEntity(req.requester_id, {
+        name: req.name,
+        description: req.description ?? undefined,
+        activity_region: req.activity_region,
+        cover_image_url: req.cover_image_url ?? undefined,
+      });
+      await manager.save(Group, created);
+      await this.insertMemberOrConflict(
+        manager,
+        this.groupMemberRepository.create({
+          group_id: created.id,
+          user_id: req.requester_id,
+          role: GroupRole.OWNER,
+        }),
+        F2_CONFLICT,
+      );
+      req.status = CreationRequestStatus.APPROVED;
+      req.approved_group_id = created.id;
+      await manager.save(GroupCreationRequest, req);
+      return created;
     });
 
-    req.status = CreationRequestStatus.APPROVED;
-    req.approved_group_id = group.id;
-    await this.creationRequestRepository.save(req);
+    // 커밋 뒤 후속 처리 (users row 잠금 해제 후): 계정 체험 시작(멱등)·배지·체험 알림
+    await this.usersService.ensureClubTrialStarted(req.requester_id);
+    this.afterGroupCreated(req.requester_id, group);
 
     await this.notificationsService.create({
       userId: req.requester_id,
@@ -287,6 +384,24 @@ export class GroupsService implements OnModuleInit {
     // 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만 설정, 멱등)
     await this.usersService.ensureClubTrialStarted(user_id);
 
+    const group = this.buildGroupEntity(user_id, createData);
+    await this.groupRepository.save(group);
+
+    const member = this.groupMemberRepository.create({
+      group_id: group.id,
+      user_id,
+      role: GroupRole.OWNER,
+    });
+    await this.groupMemberRepository.save(member);
+
+    this.afterGroupCreated(user_id, group);
+    return group;
+  }
+
+  /**
+   * 클럽 엔티티 구성 (저장 안 함). 플랫폼 관리자 생성분은 `active`, 그 외는 30일 체험판.
+   */
+  private buildGroupEntity(user_id: string, createData: Partial<Group>): Group {
     const isCreatorPlatformAdmin = isPlatformAdmin(user_id);
 
     let subscriptionOverrides: Partial<Group>;
@@ -306,18 +421,17 @@ export class GroupsService implements OnModuleInit {
       };
     }
 
-    const group = this.groupRepository.create({
+    return this.groupRepository.create({
       ...createData,
       ...subscriptionOverrides,
     });
-    await this.groupRepository.save(group);
+  }
 
-    const member = this.groupMemberRepository.create({
-      group_id: group.id,
-      user_id,
-      role: GroupRole.OWNER,
-    });
-    await this.groupMemberRepository.save(member);
+  /**
+   * 클럽 생성 후속 처리 (실패해도 생성 흐름 차단 X): 배지 평가 + 비-어드민 체험 시작 알림.
+   */
+  private afterGroupCreated(user_id: string, group: Group): void {
+    const isCreatorPlatformAdmin = isPlatformAdmin(user_id);
 
     // 신규 멤버십 발생 → club_joined 배지 평가 (실패해도 클럽 생성 흐름 차단 X).
     void this.badgesService
@@ -336,8 +450,6 @@ export class GroupsService implements OnModuleInit {
         })
         .catch((err) => console.error('[Groups] 체험 시작 알림 실패:', err));
     }
-
-    return group;
   }
 
   /**
@@ -422,9 +534,7 @@ export class GroupsService implements OnModuleInit {
    * 의미: 각 클럽 멤버 전원의 모든 게임(개인/클럽 무관)을 합쳐 평균.
    * 게임이 없는 클럽은 결과 Map에 키가 존재하지 않음(호출자에서 ?? 0 처리).
    */
-  private async computeGroupAverages(
-    groupIds: number[],
-  ): Promise<Map<number, number>> {
+  private async computeGroupAverages(groupIds: number[]): Promise<Map<number, number>> {
     if (groupIds.length === 0) return new Map();
     const rows = await this.gameRepository
       .createQueryBuilder('g')
@@ -567,13 +677,9 @@ export class GroupsService implements OnModuleInit {
       where: { user_id: In(userIds) },
     });
 
-    const statsByUser = new Map<
-      string,
-      { sum: number; highest: number; count: number }
-    >();
+    const statsByUser = new Map<string, { sum: number; highest: number; count: number }>();
     for (const g of games) {
-      const cur =
-        statsByUser.get(g.user_id) ?? { sum: 0, highest: 0, count: 0 };
+      const cur = statsByUser.get(g.user_id) ?? { sum: 0, highest: 0, count: 0 };
       cur.sum += g.total_score;
       if (g.total_score > cur.highest) cur.highest = g.total_score;
       cur.count++;
@@ -725,10 +831,7 @@ export class GroupsService implements OnModuleInit {
   /**
    * 클럽 초대 코드 조회. 아직 없으면 지연 생성(STAFF+).
    */
-  async getOrCreateInviteCode(
-    groupId: number,
-    userId: string,
-  ): Promise<{ inviteCode: string }> {
+  async getOrCreateInviteCode(groupId: number, userId: string): Promise<{ inviteCode: string }> {
     await this.assertStaffOrAbove(groupId, userId);
     const group = await this.groupRepository.findOne({ where: { id: groupId } });
     if (!group) throw new NotFoundException('클럽을 찾을 수 없습니다.');
@@ -742,10 +845,7 @@ export class GroupsService implements OnModuleInit {
   /**
    * 클럽 초대 코드 회전(재발급). 이전 코드는 즉시 무효화(STAFF+).
    */
-  async rotateInviteCode(
-    groupId: number,
-    userId: string,
-  ): Promise<{ inviteCode: string }> {
+  async rotateInviteCode(groupId: number, userId: string): Promise<{ inviteCode: string }> {
     await this.assertStaffOrAbove(groupId, userId);
     const group = await this.groupRepository.findOne({ where: { id: groupId } });
     if (!group) throw new NotFoundException('클럽을 찾을 수 없습니다.');
@@ -790,31 +890,35 @@ export class GroupsService implements OnModuleInit {
     });
     if (!group) throw new NotFoundException('유효하지 않은 초대 코드입니다.');
 
-    // 이미 이 클럽 멤버인지 확인
-    const existing = await this.groupMemberRepository.findOne({
-      where: { group_id: group.id, user_id: userId },
-    });
-    if (existing) {
-      throw new ConflictException('이미 가입된 클럽입니다.');
-    }
+    // #169 QA: 가입 승인과 동시에 들어와도 1인 1클럽이 깨지지 않게 사용자 잠금 안에서 검사·추가.
+    // 검사 순서와 문구는 기존과 같다.
+    await this.withMembershipLock(userId, async (manager) => {
+      // 이미 이 클럽 멤버인지 확인
+      const existing = await manager.findOne(GroupMember, {
+        where: { group_id: group.id, user_id: userId },
+      });
+      if (existing) {
+        throw new ConflictException('이미 가입된 클럽입니다.');
+      }
 
-    // 1인 1클럽 정책: 이미 다른 클럽에 가입돼 있으면 차단.
-    const otherMembership = await this.groupMemberRepository.findOne({
-      where: { user_id: userId },
-    });
-    if (otherMembership) {
-      throw new ConflictException(
-        '이미 가입된 클럽이 있어 다른 클럽에 가입할 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
+      // 1인 1클럽 정책: 이미 다른 클럽에 가입돼 있으면 차단.
+      const OTHER_CLUB =
+        '이미 가입된 클럽이 있어 다른 클럽에 가입할 수 없습니다. 먼저 탈퇴 후 시도해주세요.';
+      if (await this.hasAnyMembershipTx(manager, userId)) {
+        throw new ConflictException(OTHER_CLUB);
+      }
+
+      // 멤버 즉시 추가 (승인 생략)
+      await this.insertMemberOrConflict(
+        manager,
+        this.groupMemberRepository.create({
+          group_id: group.id,
+          user_id: userId,
+          role: GroupRole.MEMBER,
+        }),
+        OTHER_CLUB,
       );
-    }
-
-    // 멤버 즉시 추가 (승인 생략)
-    const member = this.groupMemberRepository.create({
-      group_id: group.id,
-      user_id: userId,
-      role: GroupRole.MEMBER,
     });
-    await this.groupMemberRepository.save(member);
 
     // 계정 단위 클럽 체험 시작(멱등)
     await this.usersService.ensureClubTrialStarted(userId);
@@ -822,9 +926,7 @@ export class GroupsService implements OnModuleInit {
     // 신규 멤버십 → 배지 평가 (실패해도 가입 흐름 차단 X)
     void this.badgesService
       .checkAndAward(userId)
-      .catch((err) =>
-        console.error('[Groups] 초대 코드 가입 후 배지 평가 실패:', err),
-      );
+      .catch((err) => console.error('[Groups] 초대 코드 가입 후 배지 평가 실패:', err));
 
     return this.getGroupDetail(group.id);
   }
@@ -934,17 +1036,34 @@ export class GroupsService implements OnModuleInit {
       throw new NotFoundException('가입 신청을 찾을 수 없습니다.');
     }
 
-    // 상태 변경
-    request.status = JoinRequestStatus.APPROVED;
-    await this.joinRequestRepository.save(request);
+    // 1인 1클럽 정책 (#169): 여러 클럽에 신청해 둔 사용자가 이미 다른 곳에 가입했으면 막는다.
+    // 신청은 PENDING 그대로 두고, 운영진이 기존 거절 기능으로 정리한다.
+    // 동시 승인 대비로 신청자 잠금 트랜잭션 안에서 검사 → 상태 변경·멤버 추가를 한 번에 커밋한다.
+    const F3_CONFLICT = '신청자가 이미 다른 클럽에 가입되어 있어 승인할 수 없습니다.';
+    await this.withMembershipLock(request.user_id, async (manager) => {
+      if (await this.hasAnyMembershipTx(manager, request.user_id)) {
+        throw new ConflictException(F3_CONFLICT);
+      }
 
-    // 멤버 추가
-    const member = this.groupMemberRepository.create({
-      group_id: groupId,
-      user_id: request.user_id,
-      role: GroupRole.MEMBER,
+      // 상태 변경
+      request.status = JoinRequestStatus.APPROVED;
+      await manager.save(GroupJoinRequest, request);
+
+      // 멤버 추가
+      await this.insertMemberOrConflict(
+        manager,
+        this.groupMemberRepository.create({
+          group_id: groupId,
+          user_id: request.user_id,
+          role: GroupRole.MEMBER,
+        }),
+        F3_CONFLICT,
+      );
+    }).catch((e) => {
+      // 트랜잭션 롤백 시 메모리 객체도 PENDING으로 되돌린다
+      request.status = JoinRequestStatus.PENDING;
+      throw e;
     });
-    await this.groupMemberRepository.save(member);
 
     // 신규 멤버의 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만, 멱등)
     await this.usersService.ensureClubTrialStarted(request.user_id);
@@ -1209,10 +1328,7 @@ export class GroupsService implements OnModuleInit {
    * @throws NotFoundException 해당 클럽 멤버가 아님
    * @throws ConflictException OWNER + 다른 멤버 존재 (이양 필요)
    */
-  async leaveGroup(
-    groupId: number,
-    userId: string,
-  ): Promise<{ ok: true; group_deleted: boolean }> {
+  async leaveGroup(groupId: number, userId: string): Promise<{ ok: true; group_deleted: boolean }> {
     const me = await this.groupMemberRepository.findOne({
       where: { group_id: groupId, user_id: userId },
     });
@@ -1237,9 +1353,7 @@ export class GroupsService implements OnModuleInit {
 
     // OWNER는 다른 멤버가 있으면 이양 후 탈퇴해야 한다.
     if (me.role === GroupRole.OWNER) {
-      throw new ConflictException(
-        '클럽장은 다른 멤버에게 클럽장을 이양한 후 탈퇴할 수 있습니다.',
-      );
+      throw new ConflictException('클럽장은 다른 멤버에게 클럽장을 이양한 후 탈퇴할 수 있습니다.');
     }
 
     await this.groupMemberRepository.delete({
@@ -1280,7 +1394,10 @@ export class GroupsService implements OnModuleInit {
       where: { group_id: groupId, user_id: actorUserId },
     });
     const actorIsPlatformAdmin = isPlatformAdmin(actorUserId);
-    if (!actorIsPlatformAdmin && (!me || GROUP_ROLE_RANK[me.role] < GROUP_ROLE_RANK[GroupRole.STAFF])) {
+    if (
+      !actorIsPlatformAdmin &&
+      (!me || GROUP_ROLE_RANK[me.role] < GROUP_ROLE_RANK[GroupRole.STAFF])
+    ) {
       throw new ForbiddenException('운영진 이상만 회원을 추방할 수 있습니다.');
     }
 
@@ -1293,9 +1410,7 @@ export class GroupsService implements OnModuleInit {
 
     // 대상이 호출자와 동급 이상이면 추방 불가 (플랫폼 관리자 제외)
     if (!actorIsPlatformAdmin && me && GROUP_ROLE_RANK[target.role] >= GROUP_ROLE_RANK[me.role]) {
-      throw new ForbiddenException(
-        '동급 이상의 역할은 추방할 수 없습니다.',
-      );
+      throw new ForbiddenException('동급 이상의 역할은 추방할 수 없습니다.');
     }
 
     await this.groupMemberRepository.delete({
@@ -1312,9 +1427,7 @@ export class GroupsService implements OnModuleInit {
         body: `${group.name} 클럽에서 운영자에 의해 제거되었습니다.`,
         targetId: String(groupId),
       })
-      .catch((err) =>
-        console.error('[Groups] 추방 알림 전송 실패:', err),
-      );
+      .catch((err) => console.error('[Groups] 추방 알림 전송 실패:', err));
 
     return { ok: true };
   }
@@ -1379,9 +1492,7 @@ export class GroupsService implements OnModuleInit {
     const memberRows = await this.groupMemberRepository.find({
       where: { group_id: groupId },
     });
-    const recipientIds = memberRows
-      .map((m) => m.user_id)
-      .filter((id) => id !== authorUserId);
+    const recipientIds = memberRows.map((m) => m.user_id).filter((id) => id !== authorUserId);
     const group = await this.groupRepository.findOne({ where: { id: groupId } });
     if (recipientIds.length > 0) {
       void this.notificationsService
@@ -1391,9 +1502,7 @@ export class GroupsService implements OnModuleInit {
           body: title,
           targetId: String(saved.id),
         })
-        .catch((err) =>
-          console.error('[Groups] 공지 알림 전송 실패:', err),
-        );
+        .catch((err) => console.error('[Groups] 공지 알림 전송 실패:', err));
     }
 
     return saved;

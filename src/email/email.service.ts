@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomInt } from 'crypto';
-import { LessThan, Repository } from 'typeorm';
+import { EntityManager, LessThan, Repository } from 'typeorm';
 import { Resend } from 'resend';
 import { EmailAuth } from './entities/email-auth.entity';
 
@@ -17,6 +17,45 @@ const OTP_RESEND_COOLDOWN_MS = 60_000;
  * (보관 1시간 + 매시간 cron = 최대 약 2시간) 이 값을 늘리면 방침도 함께 갱신할 것.
  */
 export const EMAIL_AUTH_RETENTION_MS = 60 * 60 * 1000;
+
+/** verify-otp에서 코드를 입력할 수 있는 시간(ms). 생성 시각 기준. */
+export const OTP_VERIFY_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * 인증을 마친(is_verified) 기록으로 가입·비밀번호 재설정을 할 수 있는 시간(ms). 생성 시각 기준. (#171)
+ * 인증 뒤 비밀번호·닉네임을 입력하는 동안 5분이 지나 실패하지 않도록 30분으로 둔다.
+ * 보관 기간(EMAIL_AUTH_RETENTION_MS)보다 짧아야 한다.
+ */
+export const OTP_CONSUME_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * 코드 하나에 허용하는 오답 횟수. 이 횟수에 닿으면 그 인증 기록을 지워 새 코드를 받게 한다. (#171)
+ * IP를 바꿔 가며 verify-otp를 두드리는 6자리 추측을 막는다.
+ */
+export const OTP_MAX_FAILED_ATTEMPTS = 5;
+
+/**
+ * 오답 1회마다 email_auth.code 끝에 붙이는 표시 문자 (#171 QA 보완).
+ *
+ * 오답 횟수를 서버 메모리가 아니라 DB 행에 남겨, 서버 재시작·다중 인스턴스에서도 제한이 유지되게 한다.
+ * 전용 컬럼(failed_attempts)을 추가하는 마이그레이션은 대표 확인 대기라, 그 전까지 기존 code 컬럼을 쓴다.
+ *  - 미인증 행: code = "<6자리>" + "*" × 오답 횟수. 발송 코드는 숫자뿐이라 '*'와 겹치지 않는다.
+ *  - 인증 성공 시 표시를 지우고 원래 6자리로 되돌린다 → verified 행의 code는 항상 원래 코드
+ *    (consumeVerifiedOtp의 code 비교는 그대로 동작).
+ *  - 증가·판정은 모두 조건부 UPDATE/DELETE 한 문장이라 동시 요청에도 횟수가 새지 않는다.
+ * 마이그레이션이 승인되면 failed_attempts 컬럼으로 옮긴다(보고서 초안).
+ */
+export const OTP_FAILED_MARK = '*';
+
+/** 저장된 code에서 원래 코드와 오답 횟수를 꺼낸다. */
+export function parseStoredOtp(stored: string): { base: string; failed: number } {
+  let end = stored.length;
+  while (end > 0 && stored[end - 1] === OTP_FAILED_MARK) end--;
+  return { base: stored.slice(0, end), failed: stored.length - end };
+}
+
+/** 오답이 한도에 닿은 code를 찾는 LIKE 패턴 ('%*****'). '*'는 LIKE 특수문자가 아니다. */
+const EXHAUSTED_LIKE = `%${OTP_FAILED_MARK.repeat(OTP_MAX_FAILED_ATTEMPTS)}`;
 
 @Injectable()
 export class EmailService {
@@ -134,11 +173,8 @@ export class EmailService {
     }
 
     // 5분 만료 시간 체크
-    const now = new Date();
     const createdAt = new Date(authRecord.created_at);
-    const diffMins = (now.getTime() - createdAt.getTime()) / (1000 * 60);
-
-    if (diffMins > 5) {
+    if (Date.now() - createdAt.getTime() > OTP_VERIFY_WINDOW_MS) {
       // 만료된 경우 삭제 처리
       console.warn(
         `[Email Auth Failed] (${email}) 인증 시간이 만료되었습니다. (요청 시각: ${createdAt.toISOString()})`,
@@ -147,12 +183,42 @@ export class EmailService {
       return false;
     }
 
+    const { base, failed } = parseStoredOtp(authRecord.code);
+    if (failed >= OTP_MAX_FAILED_ATTEMPTS) {
+      // 다른 요청이 한도를 채우고 아직 지우기 전인 경우. 지우고 실패.
+      await this.deleteIfExhausted(authRecord.id);
+      return false;
+    }
+
     // 코드 검증
-    if (authRecord.code === code) {
-      authRecord.is_verified = true;
-      await this.emailAuthRepository.save(authRecord);
+    if (typeof code === 'string' && code.length > 0 && base === code) {
+      // 조건부 UPDATE: 그 사이 다른 요청이 오답 한도를 채웠거나 인증·삭제했다면 affected=0 → 실패.
+      const result = await this.emailAuthRepository.manager
+        .createQueryBuilder()
+        .update(EmailAuth)
+        .set({ is_verified: true, code: base })
+        .where('id = :id', { id: authRecord.id })
+        .andWhere('is_verified = :unverified', { unverified: false })
+        .andWhere('code NOT LIKE :notExhausted', { notExhausted: EXHAUSTED_LIKE })
+        .execute();
+      if ((result.affected ?? 0) === 0) return false;
       console.log(`[Email Auth Success] (${email}) 이메일 인증이 완료되었습니다.`);
       return true;
+    }
+
+    // 오답 횟수 제한 (#171): 같은 코드에 OTP_MAX_FAILED_ATTEMPTS번 틀리면 기록을 지운다.
+    // 횟수는 DB 행(code 끝 표시)에 원자적으로 더한다. 응답은 다른 실패와 같은 false라 추측하는 쪽은 차이를 모른다.
+    await this.emailAuthRepository.manager
+      .createQueryBuilder()
+      .update(EmailAuth)
+      .set({ code: () => `CONCAT(code, '${OTP_FAILED_MARK}')` })
+      .where('id = :id', { id: authRecord.id })
+      .andWhere('is_verified = :unverified', { unverified: false })
+      .execute();
+    if (await this.deleteIfExhausted(authRecord.id)) {
+      this.logger.warn(
+        `[verifyOtp] 오답 ${OTP_MAX_FAILED_ATTEMPTS}회로 인증 기록 폐기 id=${authRecord.id}`,
+      );
     }
 
     if (process.env.NODE_ENV !== 'production') {
@@ -163,33 +229,60 @@ export class EmailService {
     return false;
   }
 
-  /**
-   * 비밀번호 재설정 등 1회성 검증 시 사용.
-   * 단일 DELETE 쿼리로 TOCTOU race condition 방지.
-   * 코드가 일치하고 5분 이내라면 행을 즉시 삭제(소비)하고 true.
-   * 동일 OTP로 두 번째 시도 시 false (재사용 방지).
-   */
-  async consumeOtp(email: string, code: string): Promise<boolean> {
-    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
-    const result = await this.emailAuthRepository
+  /** 오답 한도에 닿은 미인증 행이면 지운다. 지웠으면 true. */
+  private async deleteIfExhausted(id: number): Promise<boolean> {
+    const result = await this.emailAuthRepository.manager
       .createQueryBuilder()
       .delete()
       .from(EmailAuth)
-      .where('email = :email', { email })
-      .andWhere('code = :code', { code })
-      .andWhere('created_at >= :since', { since: fiveMinAgo })
+      .where('id = :id', { id })
+      .andWhere('is_verified = :unverified', { unverified: false })
+      .andWhere('code LIKE :exhausted', { exhausted: EXHAUSTED_LIKE })
       .execute();
     return (result.affected ?? 0) > 0;
   }
 
   /**
+   * 인증을 마친(is_verified) OTP를 1회 소비한다. 가입·비밀번호 재설정 공통. (#171)
+   *
+   * - code가 있으면: email + code + is_verified + 시간 창 조건이 모두 맞는 행을 지운다.
+   * - code가 null이면(가입 compat 모드, 구버전 앱): 이 이메일의 시간 창 안 verified 행을 모두 지운다.
+   * - 단일 DELETE라 동시 요청 중 한 건만 affected > 0이 된다(TOCTOU 방지).
+   * - manager를 넘기면 그 트랜잭션 안에서 실행된다. 이후 작업이 실패해 롤백되면 OTP도 되살아난다.
+   *
+   * 이전 consumeOtp는 is_verified를 보지 않아 reset 엔드포인트가 verify-otp의 오답 제한을
+   * 거치지 않는 코드 추측 창구가 될 수 있었다. 이제 verified 기록만 소비한다.
+   */
+  async consumeVerifiedOtp(
+    email: string,
+    code: string | null,
+    opts: { windowMs?: number; manager?: EntityManager } = {},
+  ): Promise<boolean> {
+    const since = new Date(Date.now() - (opts.windowMs ?? OTP_CONSUME_WINDOW_MS));
+    const qb = (opts.manager ?? this.emailAuthRepository.manager)
+      .createQueryBuilder()
+      .delete()
+      .from(EmailAuth)
+      .where('email = :email', { email })
+      .andWhere('is_verified = :verified', { verified: true })
+      .andWhere('created_at >= :since', { since });
+    if (code !== null) {
+      qb.andWhere('code = :code', { code });
+    }
+    const result = await qb.execute();
+    return (result.affected ?? 0) > 0;
+  }
+
+  /**
    * 보관 기간(EMAIL_AUTH_RETENTION_MS)이 지난 인증 기록을 매시간 삭제한다.
-   * 인증 완료 기록은 이후 어디서도 조회하지 않으므로(가입 API는 is_verified를 보지 않음) 지워도 된다.
+   * 가입·재설정은 생성 후 OTP_CONSUME_WINDOW_MS(30분) 안의 verified 기록만 쓰므로(#171),
+   * 그보다 긴 보관 기간이 지난 행은 지워도 된다. 오답 횟수도 행에 있으므로 함께 사라진다.
    */
   @Cron(CronExpression.EVERY_HOUR)
   async purgeOldAuthRecords(): Promise<number> {
+    const now = Date.now();
     try {
-      const cutoff = new Date(Date.now() - EMAIL_AUTH_RETENTION_MS);
+      const cutoff = new Date(now - EMAIL_AUTH_RETENTION_MS);
       const result = await this.emailAuthRepository.delete({
         created_at: LessThan(cutoff),
       });

@@ -104,7 +104,20 @@
 3. 만료 시 DB에서 삭제
 4. 코드 일치 여부 확인
 5. 성공 시 `is_verified` 플래그를 `true`로 업데이트
-6. 검증 결과 반환
+6. 오답이면 코드별 오답 횟수 +1, 5회(`OTP_MAX_FAILED_ATTEMPTS`)가 되면 기록 삭제 (#171). 응답은 다른 실패와 같음.
+   횟수는 DB 행에 둔다: 미인증 행의 `code` 끝에 오답마다 `*`를 붙인다(`UPDATE ... SET code = CONCAT(code, '*')`, 조건부 한 문장).
+   `*` 5개가 되면 `DELETE ... WHERE id=? AND is_verified=0 AND code LIKE '%*****'`. 정답은 `code NOT LIKE '%*****'` 조건부 UPDATE로
+   `is_verified=1`·`code=원래 6자리`로 바꾸므로 verified 행에는 표시가 남지 않는다. 서버 재시작·다중 인스턴스에서도 횟수가 유지된다.
+   전용 컬럼 `failed_attempts`(+ `email` 인덱스) 마이그레이션은 대표 확인 대기(#171 보고서 초안). 승인되면 컬럼으로 옮긴다.
+7. 검증 결과 반환
+
+### `consumeVerifiedOtp(email, code | null, { windowMs?, manager? }): Promise<boolean>` (#171)
+
+- 가입·비밀번호 재설정 공통 1회 소비. 단일 DELETE(`email`, `is_verified=1`, `created_at >= now-30분`, code가 있으면 `code`)
+- `affected > 0`이면 true. 동시 요청 중 한 건만 성공
+- `manager`를 넘기면 호출자 트랜잭션 안에서 실행(가입: users INSERT와 원자적)
+- code가 null이면 해당 이메일의 verified 기록 전체를 소비(가입 compat 모드 전용)
+- 기존 `consumeOtp`(is_verified 미확인, 5분)는 삭제됨
 
 ### `purgeOldAuthRecords(): Promise<number>` (Cron, 매시간)
 

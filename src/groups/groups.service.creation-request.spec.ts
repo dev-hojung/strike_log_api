@@ -21,7 +21,7 @@ import { User } from '../users/entities/user.entity';
  * 레포지토리·알림 서비스는 목으로 대체한다.
  */
 describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
-  let creationRepo: { findOne: jest.Mock; create: jest.Mock; save: jest.Mock };
+  let creationRepo: { findOne: jest.Mock; create: jest.Mock; save: jest.Mock; update: jest.Mock };
   let groupRepo: { findOne: jest.Mock };
   let memberRepo: {
     findOne: jest.Mock;
@@ -30,7 +30,7 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
     manager: { transaction: jest.Mock };
   };
   let txManager: { findOne: jest.Mock; save: jest.Mock; insert: jest.Mock; update: jest.Mock };
-  let joinRepo: { findOne: jest.Mock; save: jest.Mock };
+  let joinRepo: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
   let users: { ensureClubTrialStarted: jest.Mock };
   let badges: { checkAndAward: jest.Mock };
   let notifications: { createBulk: jest.Mock; create: jest.Mock };
@@ -47,6 +47,8 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
         created_at: new Date('2026-11-30T00:00:00Z'),
         ...v,
       })),
+      // #173 QA: 반려·취소도 PENDING 조건부 UPDATE. 기본은 1행 갱신.
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     groupRepo = { findOne: jest.fn().mockResolvedValue(null) };
     // 기본: 어느 클럽에도 소속 없음
@@ -59,6 +61,7 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
     joinRepo = {
       findOne: jest.fn().mockResolvedValue(null),
       save: jest.fn((v: object) => Promise.resolve(v)),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     // #169 QA: 잠금 트랜잭션의 EntityManager 목. 엔티티별로 기존 레포 목에 위임해
     // 트랜잭션 안/밖 호출을 같은 목으로 검증한다. users 잠금 조회는 txManager.findOne에 기록.
@@ -844,6 +847,113 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
         { where: { id: 'user-uuid' }, lock: { mode: 'pessimistic_write' } },
       ]);
       expect(calls[1]).toEqual([GroupMember, { where: { user_id: 'user-uuid' } }]);
+    });
+  });
+
+  describe('#173 QA: 반려·취소와 승인의 경합 (PENDING 조건부 UPDATE)', () => {
+    const pendingCreation = () => ({
+      id: 7,
+      requester_id: 'user-uuid',
+      name: '스트라이크 클럽',
+      description: null,
+      activity_region: '서울',
+      cover_image_url: null,
+      status: CreationRequestStatus.PENDING,
+    });
+    const pendingJoin = () => ({
+      id: 11,
+      group_id: 20,
+      user_id: 'user-uuid',
+      status: JoinRequestStatus.PENDING,
+    });
+
+    beforeEach(() => {
+      jest.spyOn(service as never, 'assertStaffOrAbove').mockResolvedValue(undefined as never);
+      jest.spyOn(service, 'getGroupDetail').mockResolvedValue({ id: 20, name: 'B 클럽' } as never);
+    });
+
+    it('생성 반려는 PENDING일 때만 REJECTED로 바꾸는 조건부 UPDATE를 쓴다 (save로 덮어쓰지 않음)', async () => {
+      creationRepo.findOne.mockResolvedValueOnce(pendingCreation());
+      const result = await service.rejectCreationRequest(
+        7,
+        'admin-uuid',
+        CreationRejectReason.OTHER,
+      );
+      expect(creationRepo.update).toHaveBeenCalledWith(
+        { id: 7, status: CreationRequestStatus.PENDING },
+        { status: CreationRequestStatus.REJECTED, reject_reason: CreationRejectReason.OTHER },
+      );
+      expect(creationRepo.save).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        status: CreationRequestStatus.REJECTED,
+        reject_reason: CreationRejectReason.OTHER,
+      });
+    });
+
+    it('승인이 먼저 커밋돼 생성 반려가 0행이면 400, 반려 알림 없음', async () => {
+      creationRepo.findOne.mockResolvedValueOnce(pendingCreation());
+      creationRepo.update.mockResolvedValueOnce({ affected: 0 });
+      await expect(
+        service.rejectCreationRequest(7, 'admin-uuid', CreationRejectReason.OTHER),
+      ).rejects.toEqual(new BadRequestException('이미 처리된 신청입니다.'));
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('신청자 취소도 조건부 UPDATE, 이미 처리돼 0행이면 400', async () => {
+      creationRepo.findOne.mockResolvedValueOnce(pendingCreation());
+      const ok = await service.cancelCreationRequest(7, 'user-uuid');
+      expect(creationRepo.update).toHaveBeenCalledWith(
+        { id: 7, requester_id: 'user-uuid', status: CreationRequestStatus.PENDING },
+        { status: CreationRequestStatus.CANCELLED },
+      );
+      expect(ok.status).toBe(CreationRequestStatus.CANCELLED);
+      expect(creationRepo.save).not.toHaveBeenCalled();
+
+      creationRepo.findOne.mockResolvedValueOnce(pendingCreation());
+      creationRepo.update.mockResolvedValueOnce({ affected: 0 });
+      await expect(service.cancelCreationRequest(7, 'user-uuid')).rejects.toEqual(
+        new BadRequestException('취소할 수 없는 상태입니다.'),
+      );
+    });
+
+    it('가입 거절은 PENDING일 때만 REJECTED로 바꾼다', async () => {
+      joinRepo.findOne.mockResolvedValueOnce(pendingJoin());
+      await expect(service.rejectJoinRequest(20, 11, 'staff-a')).resolves.toEqual({
+        message: '가입이 거절되었습니다.',
+      });
+      expect(joinRepo.update).toHaveBeenCalledWith(
+        { id: 11, group_id: 20, status: JoinRequestStatus.PENDING },
+        { status: JoinRequestStatus.REJECTED },
+      );
+      expect(joinRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('같은 가입 신청을 승인·거절 동시 처리: 승인이 먼저 커밋되면 거절은 404, APPROVED를 덮어쓰지 않음', async () => {
+      // 두 요청 모두 PENDING을 읽은 상태(경합)에서, 승인 쪽 조건부 UPDATE가 먼저 이긴다.
+      joinRepo.findOne.mockResolvedValueOnce(pendingJoin()).mockResolvedValueOnce(pendingJoin());
+      let status: JoinRequestStatus = JoinRequestStatus.PENDING;
+      const claim = (to: JoinRequestStatus) => {
+        if (status !== JoinRequestStatus.PENDING) return { affected: 0 };
+        status = to;
+        return { affected: 1 };
+      };
+      txManager.update.mockImplementationOnce(() =>
+        Promise.resolve(claim(JoinRequestStatus.APPROVED)),
+      );
+      joinRepo.update.mockImplementationOnce(() =>
+        Promise.resolve(claim(JoinRequestStatus.REJECTED)),
+      );
+
+      const approve = await service.approveJoinRequest(20, 11, 'staff-a');
+      expect(approve).toEqual({ message: '가입이 승인되었습니다.' });
+      await expect(service.rejectJoinRequest(20, 11, 'staff-b')).rejects.toEqual(
+        new NotFoundException('가입 신청을 찾을 수 없습니다.'),
+      );
+      expect(status).toBe(JoinRequestStatus.APPROVED);
+      const rejectedCalls = notifications.create.mock.calls.filter(
+        ([n]: [{ type: NotificationType }]) => n.type === NotificationType.CLUB_JOIN_REJECTED,
+      );
+      expect(rejectedCalls).toHaveLength(0);
     });
   });
 });

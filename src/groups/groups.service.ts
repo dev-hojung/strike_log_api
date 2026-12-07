@@ -365,9 +365,17 @@ export class GroupsService implements OnModuleInit {
       throw new BadRequestException('이미 처리된 신청입니다.');
     }
 
+    // #173 QA: 승인과 동시에 반려되면 승인 결과를 덮어쓰지 않도록 PENDING일 때만 바꾼다.
+    // 늦은 쪽은 순차 처리 때와 같은 400.
+    const claimed = await this.creationRequestRepository.update(
+      { id: req.id, status: CreationRequestStatus.PENDING },
+      { status: CreationRequestStatus.REJECTED, reject_reason: reason },
+    );
+    if (!claimed.affected) {
+      throw new BadRequestException('이미 처리된 신청입니다.');
+    }
     req.status = CreationRequestStatus.REJECTED;
     req.reject_reason = reason;
-    await this.creationRequestRepository.save(req);
 
     await this.notificationsService.create({
       userId: req.requester_id,
@@ -395,8 +403,15 @@ export class GroupsService implements OnModuleInit {
     if (req.status !== CreationRequestStatus.PENDING) {
       throw new BadRequestException('취소할 수 없는 상태입니다.');
     }
+    // #173 QA: 승인·반려와 동시에 취소돼도 처리 결과를 덮어쓰지 않도록 PENDING일 때만 바꾼다.
+    const claimed = await this.creationRequestRepository.update(
+      { id: req.id, requester_id: user_id, status: CreationRequestStatus.PENDING },
+      { status: CreationRequestStatus.CANCELLED },
+    );
+    if (!claimed.affected) {
+      throw new BadRequestException('취소할 수 없는 상태입니다.');
+    }
     req.status = CreationRequestStatus.CANCELLED;
-    await this.creationRequestRepository.save(req);
     return req;
   }
 
@@ -1127,8 +1142,16 @@ export class GroupsService implements OnModuleInit {
       throw new NotFoundException('가입 신청을 찾을 수 없습니다.');
     }
 
+    // #173 QA: 승인과 동시에 거절되면 승인 결과(APPROVED)를 REJECTED로 덮어쓰지 않도록
+    // PENDING일 때만 바꾼다. 늦은 쪽은 순차 처리 때와 같은 404.
+    const claimed = await this.joinRequestRepository.update(
+      { id: request.id, group_id: groupId, status: JoinRequestStatus.PENDING },
+      { status: JoinRequestStatus.REJECTED },
+    );
+    if (!claimed.affected) {
+      throw new NotFoundException('가입 신청을 찾을 수 없습니다.');
+    }
     request.status = JoinRequestStatus.REJECTED;
-    await this.joinRequestRepository.save(request);
 
     // 신청자에게 거절 알림
     const group = await this.getGroupDetail(groupId);

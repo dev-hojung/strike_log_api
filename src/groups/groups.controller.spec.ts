@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { GroupsController } from './groups.controller';
 import { GroupsService } from './groups.service';
+import { ClubEventsService } from './club-events.service';
 
 describe('GroupsController', () => {
   let controller: GroupsController;
@@ -15,7 +16,12 @@ describe('GroupsController', () => {
     getMembers: jest.fn(),
   };
 
+  // 테스트가 바꾸는 ADMIN_USER_IDS를 매 테스트 뒤 원래 값으로 되돌린다 (다른 스펙 오염 방지).
+  let originalAdminUserIds: string | undefined;
+
   beforeEach(async () => {
+    originalAdminUserIds = process.env.ADMIN_USER_IDS;
+
     const module: TestingModule = await Test.createTestingModule({
       controllers: [GroupsController],
       providers: [
@@ -23,11 +29,24 @@ describe('GroupsController', () => {
           provide: GroupsService,
           useValue: mockGroupsService,
         },
+        // 컨트롤러 생성자 의존성 (groups.controller.ts:22-25). 이 스펙의 테스트는 메서드를 쓰지 않는다.
+        {
+          provide: ClubEventsService,
+          useValue: {},
+        },
       ],
     }).compile();
 
     controller = module.get<GroupsController>(GroupsController);
     service = module.get<GroupsService>(GroupsService);
+  });
+
+  afterEach(() => {
+    if (originalAdminUserIds === undefined) {
+      delete process.env.ADMIN_USER_IDS;
+    } else {
+      process.env.ADMIN_USER_IDS = originalAdminUserIds;
+    }
   });
 
   it('should be defined', () => {

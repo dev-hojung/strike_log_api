@@ -11,6 +11,7 @@ import { GroupJoinRequest, JoinRequestStatus } from './entities/group-join-reque
 import {
   GroupCreationRequest,
   CreationRequestStatus,
+  CreationRejectReason,
 } from './entities/group-creation-request.entity';
 import { GroupAnnouncement } from './entities/group-announcement.entity';
 import { Game } from '../games/entities/game.entity';
@@ -295,6 +296,52 @@ d('GroupsService 1인 1클럽 — MySQL 통합 (#173 AC-T2·T3·M1·M4)', () => 
       const saved = await ds.getRepository(GroupCreationRequest).findOneByOrFail({ id: cr.id });
       expect(saved.status).toBe(CreationRequestStatus.APPROVED);
       expect(saved.approved_group_id).not.toBeNull();
+    }
+  }, 120_000);
+
+  it(`#173 QA(f) 같은 가입 신청을 승인·거절 동시 → 1건만 성공, 최종 상태가 성공한 쪽과 일치 (x${REPEAT})`, async () => {
+    for (let i = 0; i < REPEAT; i++) {
+      const u = await newUser();
+      const club = await newClub();
+      const jr = await newJoinRequest(club.id, u);
+      const [approve, reject] = await Promise.allSettled([
+        service.approveJoinRequest(club.id, jr, club.ownerId),
+        service.rejectJoinRequest(club.id, jr, club.ownerId),
+      ]);
+      expect([approve.status, reject.status].filter((s) => s === 'fulfilled')).toHaveLength(1);
+      const failed = (approve.status === 'rejected' ? approve : reject) as PromiseRejectedResult;
+      expect(failed.reason).toBeInstanceOf(NotFoundException);
+      if (approve.status === 'fulfilled') {
+        expect(await joinStatus(jr)).toBe(JoinRequestStatus.APPROVED);
+        expect(await membershipCount(u)).toBe(1);
+      } else {
+        expect(await joinStatus(jr)).toBe(JoinRequestStatus.REJECTED);
+        expect(await membershipCount(u)).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it(`#173 QA(g) 같은 생성 신청을 승인·반려 동시 → 1건만 성공, 반려가 이기면 클럽 없음 (x${REPEAT})`, async () => {
+    for (let i = 0; i < REPEAT; i++) {
+      const u = await newUser();
+      const cr = await newCreationRequest(u);
+      const [approve, reject] = await Promise.allSettled([
+        service.approveCreationRequest(cr.id, adminId),
+        service.rejectCreationRequest(cr.id, adminId, CreationRejectReason.OTHER),
+      ]);
+      expect([approve.status, reject.status].filter((s) => s === 'fulfilled')).toHaveLength(1);
+      const failed = (approve.status === 'rejected' ? approve : reject) as PromiseRejectedResult;
+      expect(failed.reason).toBeInstanceOf(BadRequestException);
+      const groups = await ds.getRepository(Group).count({ where: { name: cr.name } });
+      if (approve.status === 'fulfilled') {
+        expect(await creationStatus(cr.id)).toBe(CreationRequestStatus.APPROVED);
+        expect(groups).toBe(1);
+        expect(await membershipCount(u)).toBe(1);
+      } else {
+        expect(await creationStatus(cr.id)).toBe(CreationRequestStatus.REJECTED);
+        expect(groups).toBe(0);
+        expect(await membershipCount(u)).toBe(0);
+      }
     }
   }, 120_000);
 

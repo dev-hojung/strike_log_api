@@ -105,10 +105,12 @@
 4. 코드 일치 여부 확인
 5. 성공 시 `is_verified` 플래그를 `true`로 업데이트
 6. 오답이면 코드별 오답 횟수 +1, 5회(`OTP_MAX_FAILED_ATTEMPTS`)가 되면 기록 삭제 (#171). 응답은 다른 실패와 같음.
-   횟수는 DB 행에 둔다: 미인증 행의 `code` 끝에 오답마다 `*`를 붙인다(`UPDATE ... SET code = CONCAT(code, '*')`, 조건부 한 문장).
-   `*` 5개가 되면 `DELETE ... WHERE id=? AND is_verified=0 AND code LIKE '%*****'`. 정답은 `code NOT LIKE '%*****'` 조건부 UPDATE로
-   `is_verified=1`·`code=원래 6자리`로 바꾸므로 verified 행에는 표시가 남지 않는다. 서버 재시작·다중 인스턴스에서도 횟수가 유지된다.
-   전용 컬럼 `failed_attempts`(+ `email` 인덱스) 마이그레이션은 대표 확인 대기(#171 보고서 초안). 승인되면 컬럼으로 옮긴다.
+   횟수는 전용 컬럼 `email_auth.failed_attempts`(INT NOT NULL DEFAULT 0)에 둔다. 오답은 `UPDATE ... SET failed_attempts = failed_attempts + 1
+   WHERE id=? AND is_verified=0`, 이어서 `DELETE ... WHERE id=? AND is_verified=0 AND failed_attempts >= 5`. 정답은
+   `UPDATE ... SET is_verified=1 WHERE id=? AND is_verified=0 AND failed_attempts < 5`(0건이면 실패). 모두 조건부 한 문장이라
+   서버 재시작·다중 인스턴스·동시 요청에서도 횟수가 유지된다. `code` 컬럼은 발송한 6자리만 담고 변형하지 않는다.
+   ⚠ 컬럼·`IDX_email_auth_email` 인덱스는 마이그레이션 `1808000000000-AddFailedAttemptsToEmailAuth`가 만든다(`docs/171-migration-draft.md`).
+   마이그레이션 없이 이 코드를 배포하면 `email_auth` 조회가 `Unknown column`으로 실패한다.
 7. 검증 결과 반환
 
 ### `consumeVerifiedOtp(email, code | null, { windowMs?, manager? }): Promise<boolean>` (#171)

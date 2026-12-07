@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { JwtService } from '@nestjs/jwt';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { randomUUID } from 'crypto';
 import { User } from './entities/user.entity';
@@ -253,15 +253,19 @@ export class UsersService {
    * 클럽 무료 체험을 아직 시작하지 않은 유저에게 30일 체험을 시작시킨다.
    * 이미 started_at이 있으면 멱등 처리(아무 것도 하지 않음).
    * createGroup / approveJoinRequest 시작부에서 호출.
+   *
+   * `manager`를 주면 그 트랜잭션 안에서 읽고 쓴다 (#173: 멤버 추가와 함께 커밋·롤백).
+   * 호출자가 같은 트랜잭션에서 users row를 이미 FOR UPDATE로 잠갔다면 잠금 대기 없이 동작한다.
    */
-  async ensureClubTrialStarted(userId: string): Promise<void> {
-    const user = await this.userRepository.findOne({ where: { id: userId } });
+  async ensureClubTrialStarted(userId: string, manager?: EntityManager): Promise<void> {
+    const repo = manager ? manager.getRepository(User) : this.userRepository;
+    const user = await repo.findOne({ where: { id: userId } });
     if (!user || user.club_trial_started_at) return;
     const now = new Date();
     const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     user.club_trial_started_at = now;
     user.club_trial_expires_at = expires;
-    await this.userRepository.save(user);
+    await repo.save(user);
   }
 
   /**

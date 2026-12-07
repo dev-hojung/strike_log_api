@@ -13,9 +13,7 @@ import {
 import {
   EmailService,
   OTP_CONSUME_WINDOW_MS,
-  OTP_FAILED_MARK,
   OTP_MAX_FAILED_ATTEMPTS,
-  parseStoredOtp,
 } from '../email/email.service';
 import { resetSignupOtpModeWarningsForTest } from './signup-otp-mode';
 import { normalizeEmail } from '../common/normalize-email';
@@ -31,7 +29,14 @@ import { normalizeEmail } from '../common/normalize-email';
  * 실제 MySQL 잠금·동시성은 테스트 DB 통합 시험으로 따로 확인해야 한다(보고서 남은 이슈).
  */
 
-type OtpRow = { id: number; email: string; code: string; is_verified: boolean; created_at: Date };
+type OtpRow = {
+  id: number;
+  email: string;
+  code: string;
+  is_verified: boolean;
+  failed_attempts: number;
+  created_at: Date;
+};
 
 function makeWorld() {
   const users: any[] = [];
@@ -46,8 +51,7 @@ function makeWorld() {
       if (k === 'created_at') return true; // purge 경로(LessThan)는 이 테스트에서 쓰지 않는다
       return (row as any)[k] === v;
     });
-  const exhausted = (code: string) =>
-    parseStoredOtp(code).failed >= OTP_MAX_FAILED_ATTEMPTS;
+  const exhausted = (row: OtpRow, max: number) => row.failed_attempts >= max;
   const queryBuilder = (undo?: Array<() => void>) => {
     const p: any = {};
     let op: 'delete' | 'update' = 'delete';
@@ -66,15 +70,17 @@ function makeWorld() {
           const row = otps.find((o) => o.id === p.id && o.is_verified === p.unverified);
           if (!row) return { affected: 0 };
           if (op === 'delete') {
-            if (p.exhausted === undefined || !exhausted(row.code)) return { affected: 0 };
+            if (p.max === undefined || !exhausted(row, p.max)) return { affected: 0 };
             otps.splice(otps.indexOf(row), 1);
             return { affected: 1 };
           }
-          if (typeof setVals.code === 'function') {
-            row.code = row.code + OTP_FAILED_MARK; // CONCAT(code, '*')
+          if (typeof setVals.failed_attempts === 'function') {
+            if (setVals.failed_attempts() !== 'failed_attempts + 1') throw new Error('unexpected SET');
+            row.failed_attempts += 1; // failed_attempts = failed_attempts + 1
             return { affected: 1 };
           }
-          if (p.notExhausted !== undefined && exhausted(row.code)) return { affected: 0 };
+          if ('code' in setVals) throw new Error('code 컬럼 변형 금지 (#171 QA)');
+          if (p.max === undefined || exhausted(row, p.max)) return { affected: 0 };
           Object.assign(row, setVals);
           return { affected: 1 };
         }
@@ -114,7 +120,7 @@ function makeWorld() {
         Object.assign(existing, v);
         return v;
       }
-      const row = { id: ++seq, is_verified: false, created_at: new Date(), ...v };
+      const row = { id: ++seq, is_verified: false, failed_attempts: 0, created_at: new Date(), ...v };
       otps.push(row);
       return row;
     },
@@ -520,7 +526,7 @@ describe('UsersService.signup OTP 서버 검증 (#171)', () => {
       for (let i = 0; i < OTP_MAX_FAILED_ATTEMPTS - 1; i++) {
         await w.emailService.verifyOtp('c@example.com', wrongOf(code));
       }
-      expect(parseStoredOtp(w.otps[0].code)).toEqual({ base: code, failed: OTP_MAX_FAILED_ATTEMPTS - 1 });
+      expect(w.otps[0]).toMatchObject({ code, failed_attempts: OTP_MAX_FAILED_ATTEMPTS - 1 });
 
       // 재시작 또는 다른 인스턴스: 메모리 상태 없이 같은 저장소를 보는 새 서비스
       const restarted = new EmailService(
@@ -546,23 +552,24 @@ describe('UsersService.signup OTP 서버 검증 (#171)', () => {
       expect(await w.emailService.verifyOtp('p@example.com', code)).toBe(false);
     });
 
-    it('정답 인증 뒤 verified 행의 code는 오답 표시 없이 원래 코드라 가입에 그대로 쓰인다', async () => {
+    it('오답 뒤 정답 인증해도 code는 발송한 6자리 그대로라 가입에 쓰인다', async () => {
       const w = makeWorld();
       const code = await w.issueOtp('m@example.com', false);
       await w.emailService.verifyOtp('m@example.com', wrongOf(code));
       await w.emailService.verifyOtp('m@example.com', wrongOf(code));
       expect(await w.emailService.verifyOtp('m@example.com', code)).toBe(true);
-      expect(w.otps[0]).toMatchObject({ code, is_verified: true });
+      expect(w.otps[0]).toMatchObject({ code, is_verified: true, failed_attempts: 2 });
       await expect(
         w.service.signup('m@example.com', 'password123', undefined, {}, code),
       ).resolves.toBeDefined();
     });
 
-    it('오답 표시가 붙은 저장값 자체를 코드로 보내도 통과하지 않는다', async () => {
+    it('오답이 쌓여도 code 컬럼은 변하지 않고, 빈 문자열은 통과하지 않는다', async () => {
       const w = makeWorld();
       const code = await w.issueOtp('s@example.com', false);
       await w.emailService.verifyOtp('s@example.com', wrongOf(code));
-      expect(await w.emailService.verifyOtp('s@example.com', w.otps[0].code)).toBe(false);
+      expect(w.otps[0].code).toBe(code);
+      expect(w.otps[0].code).toMatch(/^\d{6}$/);
       expect(await w.emailService.verifyOtp('s@example.com', '')).toBe(false);
     });
 
@@ -575,7 +582,7 @@ describe('UsersService.signup OTP 서버 검증 (#171)', () => {
       w.ageOtps('n@example.com', 61_000);
       const c2 = await w.issueOtp('n@example.com', false);
       expect(w.otps).toHaveLength(1);
-      expect(parseStoredOtp(w.otps[0].code)).toEqual({ base: c2, failed: 0 });
+      expect(w.otps[0]).toMatchObject({ code: c2, failed_attempts: 0 });
     });
   });
 

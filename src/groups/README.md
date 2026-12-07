@@ -7,7 +7,7 @@
 - 클럽 생성 신청 → 관리자 승인 플로우
 - 클럽 가입 신청 → 운영진 이상 승인 플로우
 - **초대 코드** → 코드 보유자는 승인 없이 즉시 가입 (1인 1클럽 정책 유지)
-- **1인 1클럽 정책**: 초대 코드 가입·가입 신청뿐 아니라 **클럽 생성 신청·생성 승인·가입 승인**에서도 이미 소속 클럽이 있으면 409 (#169). 승인 단계에서 막힌 신청은 PENDING으로 남고, 관리자/운영진이 기존 반려·거절로 정리한다. 플랫폼 관리자의 직접 생성(`POST /groups`)은 예외. **동시성**: 생성 승인·가입 승인·초대 코드 가입은 트랜잭션 안에서 신청자 `users` row를 `FOR UPDATE`로 잠근 뒤 소속을 검사·추가하므로, 같은 사용자에 대한 요청이 동시에 와도 1건만 성공한다. 멤버 저장의 `ER_DUP_ENTRY`도 같은 409로 변환한다.
+- **1인 1클럽 정책**: 초대 코드 가입·가입 신청뿐 아니라 **클럽 생성 신청·생성 승인·가입 승인**에서도 이미 소속 클럽이 있으면 409 (#169). 승인 단계에서 막힌 신청은 PENDING으로 남고, 관리자/운영진이 기존 반려·거절로 정리한다. 플랫폼 관리자의 직접 생성(`POST /groups`)도 #173부터 같은 정책(이미 소속이면 409 F1, PRD D1-a — 대표 확정 대기). **동시성**: 생성 승인·가입 승인·초대 코드 가입·관리자 직접 생성은 트랜잭션 안에서 대상 사용자 `users` row를 `FOR UPDATE`로 잠근 뒤 소속을 검사·추가하므로, 같은 사용자에 대한 요청이 동시에 와도 1건만 성공한다. **DB 제약(#173)**: `group_members.user_id` 유니크 인덱스 `UQ_group_members_user_id`가 최종 방어선이다. 멤버는 `insert`로 넣고, 충돌한 키가 `UQ_group_members_user_id`/`PRIMARY`일 때만 경로별 409 문구로 바꾼다(그 밖의 중복 키는 그대로 전파). 신청 상태는 `status=pending` 조건부 UPDATE로 선점해, 같은 신청을 동시에 두 번 승인하면 늦은 쪽은 순차 처리 때와 같은 응답(가입 404 / 생성 400)을 받는다. 클럽·멤버·신청 상태·계정 체험 시작은 한 트랜잭션으로 커밋되고, 알림·배지는 커밋 뒤에만 나간다.
 - 클럽 리더보드 (평균 점수 기반 순위)
 - 체험판 자동 관리 및 만료 알림 스케줄러
 - **정기전/모임** 생성·참가자·레인배치·결과집계
@@ -231,8 +231,13 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `1804000000000-AddTeamBetMode.ts` | `game_rooms.team_mode`/`team_count` + `game_room_participants.team_no` (내기 팀전) |
 | `1805000000000-AddInviteCodeToGroups.ts` | `groups.invite_code VARCHAR(12) NULL` + `UQ_groups_invite_code` 유니크 인덱스 (초대 코드) |
 | `1806000000000-AddAdminRemindedAtToCreationRequests.ts` | `group_creation_requests.admin_reminded_at DATETIME(6) NULL` (미처리 신청 재알림 기록, #123) |
+| `1809000000000-AddUniqueUserIdToGroupMembers.ts` (**초안, 대표 추가 대기** → `docs/173-migration-draft.md`) | `UQ_group_members_user_id` 유니크 인덱스 (1인 1클럽 DB 제약, #173). 중복 소속이 있으면 데이터를 건드리지 않고 중단 |
 
 > `migrationsRun: true` 설정으로 서버 기동 시 자동 적용됨. **배포 전 DB 백업 필수.**
+>
+> **#173 배포 체크리스트 (1809 포함 배포 전 필수):** ① 운영 DB에서 중복 소속 확인 SQL 실행(읽기 전용, `docs/173-migration-draft.md` "운영 데이터 확인" 1) → 0행 확인 ② 중복이 있으면 정리 방침(D2)대로 대표가 정리 후 다시 0행 확인 ③ DB 백업 ④ 배포 → 기동 로그에서 `AddUniqueUserIdToGroupMembers1809000000000` 적용 확인. 중복이 남은 채 배포하면 마이그레이션이 실패해 **서버가 뜨지 않는다.**
+>
+> 실제 DB 동시성 테스트: `STRIKE_LOG_MYSQL_INT=1 npx jest --ci src/groups/groups.service.membership.mysql-int.spec.ts --runInBand` (로컬 `strike_log_test` 전용, 기본 `npm test`에서는 건너뜀)
 
 ## 인증
 

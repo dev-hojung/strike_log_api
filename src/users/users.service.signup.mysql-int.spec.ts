@@ -195,6 +195,23 @@ d('UsersService.signup — MySQL 통합 (#170 AC-4·AC-6·AC-7, #171)', () => {
     }
   });
   // ── #171 QA 보완 ──
+  it('#171 AC-20 스키마: email_auth.failed_attempts(INT NOT NULL DEFAULT 0)와 email 인덱스가 있다', async () => {
+    const cols = await ds.query(
+      `SELECT DATA_TYPE AS t, IS_NULLABLE AS n, COLUMN_DEFAULT AS d FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'email_auth' AND COLUMN_NAME = 'failed_attempts'`,
+      [DATABASE],
+    );
+    expect(cols).toHaveLength(1);
+    expect(cols[0]).toMatchObject({ t: 'int', n: 'NO' });
+    expect(String(cols[0].d)).toBe('0');
+    const idx = await ds.query(
+      `SELECT COLUMN_NAME AS c FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'email_auth' AND INDEX_NAME = 'IDX_email_auth_email'`,
+      [DATABASE],
+    );
+    expect(idx.map((r: { c: string }) => r.c)).toEqual(['email']);
+  });
+
   it('#171 users INSERT가 실패하면 트랜잭션 롤백으로 OTP가 되살아나 같은 code로 다시 가입된다', async () => {
     const email = newEmail();
     await seedVerifiedOtp(email, '121212');
@@ -222,22 +239,27 @@ d('UsersService.signup — MySQL 통합 (#170 AC-4·AC-6·AC-7, #171)', () => {
     for (let i = 0; i < OTP_MAX_FAILED_ATTEMPTS - 1; i++) {
       expect(await a.verifyOtp(email, '000000')).toBe(false);
     }
-    expect((await repo.findOne({ where: { email } }))?.code).toBe(
-      '343434' + '*'.repeat(OTP_MAX_FAILED_ATTEMPTS - 1),
-    );
+    expect(await repo.findOne({ where: { email } })).toMatchObject({
+      code: '343434',
+      failed_attempts: OTP_MAX_FAILED_ATTEMPTS - 1,
+    });
     expect(await b.verifyOtp(email, '000000')).toBe(false);
     expect(await repo.count({ where: { email } })).toBe(0);
     expect(await b.verifyOtp(email, '343434')).toBe(false);
   });
 
-  it(`#171 오답 ${OTP_MAX_FAILED_ATTEMPTS - 1}회 뒤 정답은 성공하고 code는 원래 값으로 돌아온다`, async () => {
+  it(`#171 오답 ${OTP_MAX_FAILED_ATTEMPTS - 1}회 뒤 정답은 성공하고 code는 발송값 그대로다`, async () => {
     const email = newEmail();
     const repo = ds.getRepository(EmailAuth);
     await repo.save(repo.create({ email, code: '565656', is_verified: false }));
     const svc = new EmailService({ get: () => undefined } as any, repo);
     for (let i = 0; i < OTP_MAX_FAILED_ATTEMPTS - 1; i++) await svc.verifyOtp(email, '000000');
     expect(await svc.verifyOtp(email, '565656')).toBe(true);
-    expect(await repo.findOne({ where: { email } })).toMatchObject({ code: '565656', is_verified: true });
+    expect(await repo.findOne({ where: { email } })).toMatchObject({
+      code: '565656',
+      is_verified: true,
+      failed_attempts: OTP_MAX_FAILED_ATTEMPTS - 1,
+    });
   });
 
   it('#171 동시 오답이 몰려도 횟수가 새지 않는다', async () => {

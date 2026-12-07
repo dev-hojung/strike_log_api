@@ -1,12 +1,15 @@
-# #176 단위 테스트 자동 검사 (tsc + jest)
+# #176 단위 테스트 자동 검사 (tsc + jest), #189 빌드 검사·production 트리거 추가
 # - DB·비밀값·.env 없이 실행한다. mysql-int spec은 STRIKE_LOG_MYSQL_INT 미설정 시 자동 skip.
 # - e2e(test:e2e)는 DB가 필요해 실행하지 않는다.
 # - 무료 Actions 분량을 아끼려고 Node 1개 버전 + npm 캐시 + 이전 실행 취소를 쓴다.
+# - production push에서도 돈다: Railway "Wait for CI"는 배포 브랜치 push에서 도는 워크플로를 기다린다.
+#   (Promote 워크플로가 GITHUB_TOKEN으로 push하면 push 이벤트가 생기지 않으므로 Promote가 이 워크플로를
+#    workflow_dispatch로 production ref에 다시 실행한다.)
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, production]
   pull_request:
   workflow_dispatch:
 
@@ -39,3 +42,6 @@ jobs:
 
       - name: Unit tests
         run: npx jest --ci
+
+      - name: Build
+        run: npm run build

@@ -46,7 +46,7 @@
   - `compat`(기본·미설정·오타): code가 없으면(구버전 앱 1.0.5+40 이하) 이 이메일의 verified 기록으로 대신 확인. code가 오면 엄격 검증(틀리면 폴백 없이 400)
   - `strict`: code 없는 요청은 400
 - 관측 로그: 성공 시 `signup ok signup_otp_path=code|legacy_verified` (이메일 원문 없음). strict 전환 판단 근거
-- verify-otp 오답 5회면 해당 인증 기록 폐기(`OTP_MAX_FAILED_ATTEMPTS`, 횟수는 DB `email_auth.failed_attempts` 컬럼에 원자적으로 기록 → 재시작·다중 인스턴스에서도 유지. 마이그레이션 `1808000000000-AddFailedAttemptsToEmailAuth` 필수)
+- verify-otp 오답 5회면 해당 인증 기록 폐기(`OTP_MAX_FAILED_ATTEMPTS`, 횟수는 DB `email_auth.code` 끝 `*` 표시로 기록 → 재시작·다중 인스턴스에서도 유지)
 - rate limit: signup IP 1시간 5회, verify-otp IP 60초 5회 (`signup-rate-limit.spec.ts`가 HTTP 429와 X-Forwarded-For별 집계를 확인)
 
 ### 운영: compat → strict 전환 (대표 결정)

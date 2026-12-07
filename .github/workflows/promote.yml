@@ -1,0 +1,149 @@
+# #189 운영 반영(Promote) — main에 이미 올라간 커밋을 production 브랜치로 fast-forward 한다.
+# - Railway는 production 브랜치만 배포한다. main push는 운영에 배포되지 않는다.
+# - 대표가 Actions 탭에서 직접 실행한다 (workflow_dispatch 전용, push·PR·schedule 트리거 없음).
+# - 비밀값(Secrets)은 쓰지 않는다. GITHUB_TOKEN만 쓴다.
+# - force push 하지 않는다. production을 되감아야 하면 사람이 직접 판단한다.
+# - GITHUB_TOKEN은 .github/workflows/ 를 바꾸는 push를 할 수 없다(GitHub 제한).
+#   반영 범위에 워크플로 파일 변경이 있으면 이 워크플로는 실패하고, 대표가 직접 push 하도록 안내한다.
+name: Promote to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: '운영에 반영할 커밋 SHA (비우면 main 최신)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: promote-production
+  cancel-in-progress: false
+
+permissions:
+  contents: write # production 브랜치 fast-forward push
+  actions: write # 반영 후 production ref에서 CI 재실행(workflow_dispatch) + CI 결과 조회
+
+jobs:
+  promote:
+    # main에 있는 이 파일 버전으로만 실행한다 (다른 브랜치에서 고친 버전으로 실행 방지).
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check and promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          fail() {
+            {
+              echo "## ❌ 운영 반영 중단"
+              echo ""
+              echo "$1"
+              echo ""
+              echo "production 브랜치는 바뀌지 않았습니다."
+            } >> "$S"
+            echo "::error::$1"
+            exit 1
+          }
+
+          git fetch --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+
+          # 1) 대상 SHA 해석
+          if [ -z "$INPUT_SHA" ]; then
+            SHA="$(git rev-parse origin/main)"
+          else
+            if ! printf '%s' "$INPUT_SHA" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+              fail "sha 입력 형식이 올바르지 않습니다 (16진수 7~40자)."
+            fi
+            SHA="$(git rev-parse --verify --quiet "${INPUT_SHA}^{commit}")" \
+              || fail "커밋을 찾을 수 없습니다: \`${INPUT_SHA}\`"
+          fi
+          SHORT="$(git rev-parse --short "$SHA")"
+
+          # 2) main에 포함된 커밋인지
+          git merge-base --is-ancestor "$SHA" origin/main \
+            || fail "\`${SHORT}\` 는 main에 포함된 커밋이 아닙니다."
+
+          # 3) production 브랜치 존재 여부
+          if ! git rev-parse --verify --quiet refs/remotes/origin/production >/dev/null; then
+            fail "production 브랜치가 없습니다. 대표가 먼저 '현재 운영에 떠 있는 커밋'으로 production 브랜치를 만들어야 합니다 (README '배포·롤백' 참고)."
+          fi
+          PROD="$(git rev-parse origin/production)"
+
+          if [ "$PROD" = "$SHA" ]; then
+            {
+              echo "## ✅ 이미 반영됨"
+              echo ""
+              echo "production이 이미 \`${SHORT}\` 입니다. 할 일이 없습니다."
+            } >> "$S"
+            exit 0
+          fi
+
+          # 4) fast-forward 가능 여부 (force push 금지)
+          git merge-base --is-ancestor "$PROD" "$SHA" \
+            || fail "production(\`$(git rev-parse --short "$PROD")\`)에 \`${SHORT}\` 에 없는 커밋이 있어 fast-forward 할 수 없습니다. 수동 확인이 필요합니다."
+
+          # 5) 워크플로 파일 변경 포함 여부 (GITHUB_TOKEN은 이런 push를 할 수 없음)
+          WF_CHANGED="$(git diff --name-only "$PROD" "$SHA" -- .github/workflows/)"
+          if [ -n "$WF_CHANGED" ]; then
+            fail "반영 범위에 워크플로 파일 변경이 있어 자동 반영할 수 없습니다 (GitHub 제한):
+          $(printf '%s\n' "$WF_CHANGED" | sed 's/^/- /')
+
+          대표가 로컬에서 직접 반영하세요: \`git fetch origin && git push origin ${SHA}:refs/heads/production\`
+          (이 push에서는 CI가 production에서 자동으로 돕니다.)"
+          fi
+
+          # 6) 대상 SHA의 CI 성공 확인
+          OK_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&status=success&per_page=1" --jq '.total_count')"
+          if [ "${OK_COUNT:-0}" -lt 1 ]; then
+            LATEST="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status)/\(.conclusion)"' 2>/dev/null || true)"
+            fail "\`${SHORT}\` 의 CI 성공 기록이 없습니다 (최근 상태: ${LATEST:-실행 기록 없음}). CI가 끝날 때까지 기다리거나, 실패를 고친 뒤 다시 실행하세요. 한 번에 여러 커밋을 push했다면 중간 커밋에는 CI 기록이 없으니 main 최신 커밋을 쓰세요."
+          fi
+
+          # 7) 요약: 포함 커밋·새 마이그레이션
+          MIGRATIONS="$(git diff --name-only --diff-filter=A "$PROD" "$SHA" -- src/migrations/)"
+          CHANGED_MIGRATIONS="$(git diff --name-only --diff-filter=MDR "$PROD" "$SHA" -- src/migrations/)"
+          {
+            echo "## 🚀 운영 반영: \`$(git rev-parse --short "$PROD")\` → \`${SHORT}\`"
+            echo ""
+            echo "- CI(ci.yml) 성공 확인됨"
+            echo ""
+            echo "### 포함된 커밋"
+            echo '```'
+            git log --oneline --no-decorate "${PROD}..${SHA}"
+            echo '```'
+            echo ""
+            if [ -n "$MIGRATIONS" ] || [ -n "$CHANGED_MIGRATIONS" ]; then
+              echo "### ⚠️ 운영 DB 스키마 변경 포함"
+              echo ""
+              echo "서버가 부팅할 때 아래 마이그레이션이 운영 DB에 자동 적용됩니다 (\`migrationsRun: true\`)."
+              echo ""
+              [ -n "$MIGRATIONS" ] && printf '%s\n' "$MIGRATIONS" | sed 's/^/- (새 파일) /'
+              [ -n "$CHANGED_MIGRATIONS" ] && printf '%s\n' "$CHANGED_MIGRATIONS" | sed 's/^/- (기존 파일 변경·삭제 — 확인 필요) /'
+              echo ""
+              echo "README '마이그레이션 포함 배포 체크리스트'를 확인하세요."
+            else
+              echo "### 마이그레이션 변경 없음"
+            fi
+          } >> "$S"
+
+          # 8) production fast-forward (force 금지)
+          git push origin "${SHA}:refs/heads/production"
+          echo "" >> "$S"
+          echo "production 브랜치를 \`${SHORT}\` 로 옮겼습니다. Railway Deployments에서 배포·헬스 체크 결과를 확인하세요." >> "$S"
+
+          # 9) production ref에서 CI 재실행 (GITHUB_TOKEN push는 push 이벤트 워크플로를 만들지 않음 → Railway Wait for CI 대비)
+          if gh workflow run ci.yml --ref production; then
+            echo "- production ref에서 CI 재실행을 요청했습니다." >> "$S"
+          else
+            echo "- ⚠️ production ref CI 재실행 요청 실패 (배포에는 영향 없을 수 있음, Railway 상태 확인)." >> "$S"
+          fi

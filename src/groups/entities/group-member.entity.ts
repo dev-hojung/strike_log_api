@@ -1,12 +1,4 @@
-import {
-  Entity,
-  Column,
-  CreateDateColumn,
-  Index,
-  ManyToOne,
-  JoinColumn,
-  PrimaryColumn,
-} from 'typeorm';
+import { Entity, Column, CreateDateColumn, ManyToOne, JoinColumn, PrimaryColumn } from 'typeorm';
 import type { Group } from './group.entity';
 import { User } from '../../users/entities/user.entity';
 
@@ -34,16 +26,9 @@ export const GROUP_ROLE_RANK: Record<GroupRole, number> = {
 };
 
 /**
- * 1인 1클럽 DB 제약 이름 (#173). 서비스의 409 변환이 이 이름으로 충돌 키를 구분한다.
- * 마이그레이션 `AddUniqueUserIdToGroupMembers1809000000000`(docs/173-migration-draft.md)이 만든다.
- */
-export const GROUP_MEMBERS_USER_UNIQUE = 'UQ_group_members_user_id';
-
-/**
  * 클럽-사용자 연결 (가입) 관리 엔티티
  */
 @Entity('group_members')
-@Index(GROUP_MEMBERS_USER_UNIQUE, ['user_id'], { unique: true })
 export class GroupMember {
   @PrimaryColumn()
   group_id: number;

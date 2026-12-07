@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { FindOperator, Repository } from 'typeorm';
-import { EmailService, EMAIL_AUTH_RETENTION_MS } from './email.service';
+import { EmailService, EMAIL_AUTH_RETENTION_MS, parseStoredOtp } from './email.service';
 import { EmailAuth } from './entities/email-auth.entity';
 
 describe('EmailService.purgeOldAuthRecords', () => {
@@ -39,9 +39,9 @@ describe('EmailService.purgeOldAuthRecords', () => {
   });
 });
 
-describe('EmailService.verifyOtp 오답 횟수 failed_attempts 컬럼 기록 (#171 QA 재보완)', () => {
+describe('EmailService.verifyOtp 오답 횟수 DB 기록 (#171 QA 보완)', () => {
   type Call = { op: string; set?: any; conds: Array<[string, Record<string, unknown>]> };
-  const setup = (stored: string, affected = 1, failed = 0) => {
+  const setup = (stored: string, affected = 1) => {
     const calls: Call[] = [];
     const manager = {
       createQueryBuilder: () => {
@@ -64,7 +64,6 @@ describe('EmailService.verifyOtp 오답 횟수 failed_attempts 컬럼 기록 (#1
         id: 7,
         email: 'a@b.c',
         code: stored,
-        failed_attempts: failed,
         is_verified: false,
         created_at: new Date(),
       }),
@@ -80,18 +79,18 @@ describe('EmailService.verifyOtp 오답 횟수 failed_attempts 컬럼 기록 (#1
     return { service, calls };
   };
 
-  it('정답: id·미인증·failed_attempts<5 조건의 UPDATE 한 번으로 인증하고 code는 건드리지 않는다', async () => {
-    const { service, calls } = setup('123456', 1, 2);
+  it('정답: id·미인증·한도 미달 조건의 UPDATE 한 번으로 인증하고 code를 원래 값으로 되돌린다', async () => {
+    const { service, calls } = setup('123456**');
     await expect(service.verifyOtp('a@b.c', '123456')).resolves.toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0].op).toBe('update');
-    expect(calls[0].set).toEqual({ is_verified: true });
+    expect(calls[0].set).toEqual({ is_verified: true, code: '123456' });
     const sql = calls[0].conds.map((c) => c[0]).join(' AND ');
-    expect(sql).toContain('failed_attempts < :max');
+    expect(sql).toContain('code NOT LIKE');
     expect(Object.assign({}, ...calls[0].conds.map((c) => c[1]))).toMatchObject({
       id: 7,
       unverified: false,
-      max: 5,
+      notExhausted: '%*****',
     });
   });
 
@@ -100,31 +99,21 @@ describe('EmailService.verifyOtp 오답 횟수 failed_attempts 컬럼 기록 (#1
     await expect(service.verifyOtp('a@b.c', '123456')).resolves.toBe(false);
   });
 
-  it('오답: failed_attempts = failed_attempts + 1(원자적 증가) 뒤 failed_attempts >= 5 인 행만 지우는 DELETE', async () => {
+  it("오답: SQL에서 CONCAT으로 '*'를 붙이고(원자적 증가), 한도에 닿은 행만 지우는 DELETE를 보낸다", async () => {
     const { service, calls } = setup('123456');
     await expect(service.verifyOtp('a@b.c', '000000')).resolves.toBe(false);
     expect(calls.map((c) => c.op)).toEqual(['update', 'delete']);
-    expect(Object.keys(calls[0].set)).toEqual(['failed_attempts']);
-    expect(calls[0].set.failed_attempts()).toBe('failed_attempts + 1');
-    expect(calls[1].conds.map((c) => c[0]).join(' AND ')).toContain('failed_attempts >= :max');
+    expect(calls[0].set.code()).toBe("CONCAT(code, '*')");
     expect(Object.assign({}, ...calls[1].conds.map((c) => c[1]))).toMatchObject({
       id: 7,
       unverified: false,
-      max: 5,
+      exhausted: '%*****',
     });
   });
 
-  it('이미 한도(5)에 닿은 행이면 정답이어도 인증 UPDATE 없이 삭제만 시도하고 실패', async () => {
-    const { service, calls } = setup('123456', 1, 5);
-    await expect(service.verifyOtp('a@b.c', '123456')).resolves.toBe(false);
-    expect(calls.map((c) => c.op)).toEqual(['delete']);
-  });
-
-  it('code 컬럼 값은 변형하지 않는다(어떤 UPDATE도 code를 set하지 않음)', async () => {
-    const { service, calls } = setup('123456');
-    await service.verifyOtp('a@b.c', '000000');
-    await service.verifyOtp('a@b.c', '123456');
-    expect(calls.filter((c) => c.op === 'update').every((c) => !('code' in c.set))).toBe(true);
+  it('parseStoredOtp는 원래 코드와 오답 횟수를 꺼낸다', () => {
+    expect(parseStoredOtp('123456')).toEqual({ base: '123456', failed: 0 });
+    expect(parseStoredOtp('123456***')).toEqual({ base: '123456', failed: 3 });
   });
 });
 

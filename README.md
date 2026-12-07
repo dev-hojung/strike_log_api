@@ -140,3 +140,58 @@ NestJS 런타임에서는 `app.module.ts`의 `migrationsRun: true`로 부팅 시
 - 도메인: `api.strikelog.xyz` (Cloudflare DNS, Railway TLS)
 - 푸시: Firebase Spark
 - 마이그레이션은 부팅 시 자동
+- **배포 브랜치: `production`** (#189). `main` push는 운영에 배포되지 않는다. 운영 반영은 아래 "배포·롤백" 절차로만 한다.
+- 헬스 체크: `GET /health` (Railway Healthcheck Path)
+
+## 배포·롤백 (#189)
+
+### 브랜치 역할
+| 브랜치 | 역할 | 운영 배포 |
+|---|---|---|
+| `main` | 통합 브랜치. ai-company 승인 시 자동 push 대상 | ❌ (CI만 실행) |
+| `production` | 운영 브랜치. Railway가 이 브랜치만 본다 | ✅ |
+
+### 평소 운영 반영 (Promote)
+1. `main`의 CI(Actions › CI: 타입 검사·테스트·빌드)가 초록색인지 확인한다.
+2. GitHub › Actions › **Promote to production** › Run workflow (Branch: `main`).
+   - `sha` 입력: 반영할 커밋. 비우면 main 최신.
+3. 워크플로가 순서대로 검사한다. 하나라도 걸리면 production은 바뀌지 않는다.
+   - sha가 main에 포함된 커밋인지
+   - production 브랜치가 있는지, fast-forward가 가능한지 (force push 안 함)
+   - 반영 범위에 `.github/workflows/` 변경이 있는지 → 있으면 중단하고 "직접 push" 안내 (GitHub 기본 토큰 제한)
+   - 해당 sha의 CI 성공 기록
+4. 실행 결과 Summary에서 **포함된 커밋**과 **⚠️ 마이그레이션 목록**을 확인한다.
+5. production이 옮겨지면 Railway가 빌드 → 부팅(마이그레이션 자동 적용) → `/health` 확인 후 트래픽을 넘긴다.
+6. `curl https://api.strikelog.xyz/health` 로 확인한다.
+
+### 직접 반영 (워크플로 파일이 바뀐 경우·긴급)
+```bash
+git fetch origin
+git push origin <sha>:refs/heads/production   # force(-f) 금지
+```
+- 이 push에서는 CI가 production에서 자동으로 돈다. Railway "Wait for CI"가 켜져 있으면 CI 실패 시 배포되지 않는다.
+
+### 롤백 — 코드만 문제일 때
+1. Railway › 서비스 › Deployments에서 직전 성공 배포를 Redeploy(또는 Rollback)한다 (추정: Railway 기본 기능).
+   - 참고: Redeploy 후 "Wait for CI" 설정이 꺼진다는 사용자 보고가 있다 (추정). 롤백 뒤 설정을 다시 확인한다.
+2. main에 수정 커밋 → CI 성공 → Promote.
+3. production 브랜치는 되감지 않는다. 다음 Promote가 fast-forward로 이어 간다.
+
+### 롤백 — 마이그레이션 문제일 때
+- 코드 롤백만으로는 스키마가 돌아가지 않는다. 이전 코드가 새 스키마에서 동작하는지 먼저 판단한다.
+- 우선 **되돌리는 마이그레이션을 새로 만들어 앞으로 반영(forward fix)** 한다.
+- 운영 DB에서 `migration:revert`를 실행하는 일은 **대표만** 한다 (운영 DB 접속 정보 필요, 개발팀 금지).
+
+### 마이그레이션 정책
+- 부팅 시 자동 적용(`migrationsRun: true`)을 유지한다. 운영 `synchronize`는 꺼져 있다(`app.module.ts`).
+- 배포 중에는 이전 서버와 구버전 앱이 함께 존재한다. 그래서 **확장 → 앱 전환 → 정리** 순서로 나눈다.
+  - 컬럼·테이블 추가(nullable 또는 기본값) → 코드가 새 구조를 쓰게 반영 → 다음 배포에서 옛 컬럼 삭제
+  - 컬럼·테이블 삭제, 이름 변경, NOT NULL 추가를 한 번에 하지 않는다.
+- 이미 운영에 적용된 마이그레이션 파일은 고치거나 지우지 않는다 (Promote Summary에 "기존 파일 변경·삭제"로 표시됨).
+
+### 마이그레이션 포함 배포 체크리스트 (Promote Summary에 ⚠️가 뜨면)
+- [ ] 각 마이그레이션의 `down()`이 있고, 로컬 테스트 DB에서 run → revert → run 왕복을 확인했다 (#131 절차)
+- [ ] 이전 서버 코드가 새 스키마에서도 동작한다 (확장만 하는 변경인가)
+- [ ] Railway MySQL 백업(스냅샷)이 최근 것으로 있다 (대표 확인, 백업 기능 범위는 추정)
+- [ ] 사용자가 적은 시간대에 반영한다
+- [ ] 반영 후 `/health` 200, Railway 로그에 마이그레이션 오류가 없다

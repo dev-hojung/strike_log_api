@@ -13,12 +13,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, In, Repository } from 'typeorm';
 import { randomInt } from 'crypto';
 import { Group, SubscriptionStatus } from './entities/group.entity';
-import {
-  GroupMember,
-  GroupRole,
-  GROUP_ROLE_RANK,
-  GROUP_MEMBERS_USER_UNIQUE,
-} from './entities/group-member.entity';
+import { GroupMember, GroupRole, GROUP_ROLE_RANK } from './entities/group-member.entity';
 import { GroupJoinRequest, JoinRequestStatus } from './entities/group-join-request.entity';
 import {
   GroupCreationRequest,
@@ -34,11 +29,6 @@ import { BadgesService } from '../badges/badges.service';
 import { UsersService } from '../users/users.service';
 import { isPlatformAdmin, platformAdminIds } from '../common/admin';
 import { DiscordNotifierService } from '../common/discord-notifier.service';
-import { isDuplicateKeyError } from '../common/db-errors';
-
-/** 1인 1클럽: 이미 소속이 있는 사용자가 새 클럽을 만들려 할 때 (#169 F1, #173 관리자 직접 생성에도 사용) */
-const F1_ALREADY_IN_CLUB =
-  '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.';
 
 @Injectable()
 export class GroupsService implements OnModuleInit {
@@ -82,11 +72,8 @@ export class GroupsService implements OnModuleInit {
    * 두 번째 요청은 첫 번째 커밋 뒤에 소속 검사를 하므로 409로 막힌다.
    * (MySQL REPEATABLE READ: 스냅샷은 잠금 획득 뒤 첫 일반 SELECT 시점에 만들어진다.)
    *
-   * 주의: `work` 안에서는 다른 커넥션으로 같은 users row를 수정하는 호출을 하면 잠금 대기에 걸린다.
-   * 체험 시작은 `usersService.ensureClubTrialStarted(userId, manager)`처럼 같은 manager로 호출한다 (#173).
-   *
-   * #173: `group_members.user_id` 유니크 제약(UQ_group_members_user_id)이 DB 단의 최종 방어선이다.
-   * 잠금을 거치지 않는 경로(직접 SQL·향후 추가 코드)가 생겨도 두 번째 소속은 ER_DUP_ENTRY → 409가 된다.
+   * 주의: `work` 안에서는 다른 커넥션으로 같은 users row를 수정하는 호출
+   * (예: usersService.ensureClubTrialStarted)을 하면 잠금 대기에 걸린다 → 커밋 뒤에 호출한다.
    */
   private async withMembershipLock<T>(
     userId: string,
@@ -108,30 +95,25 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 멤버 row INSERT. 중복 키는 충돌한 키에 따라 정책 409 문구로 바꾼다 (#169 QA, #173).
-   *  - `UQ_group_members_user_id`(1인 1클럽) 충돌 → `otherClub`
-   *  - `PRIMARY`(group_id, user_id: 같은 클럽 중복) 충돌 → `sameClub` (없으면 `otherClub`)
-   *  - 그 밖의 중복 키·키를 알 수 없는 오류 → 변환하지 않고 그대로 다시 던진다
-   * `save`가 아니라 `insert`를 쓴다: 복합 PK 엔티티의 `save`는 기존 행이 있으면 UPDATE로 바뀌어
-   * 충돌이 조용히 묻힐 수 있다.
+   * 멤버 row 저장. 유니크 충돌(ER_DUP_ENTRY)은 정책 409 문구로 바꾼다 (#169 QA).
+   * 현재는 PK(group_id, user_id) 충돌만 해당하고, `group_members.user_id` 유니크 제약이
+   * 추가되면(대표 확인 필요) 잠금을 거치지 않은 경로의 다중 소속도 같은 409로 막힌다.
    */
   private async insertMemberOrConflict(
     manager: EntityManager,
-    member: Pick<GroupMember, 'group_id' | 'user_id' | 'role'>,
-    messages: { otherClub: string; sameClub?: string },
+    member: GroupMember,
+    conflictMessage: string,
   ): Promise<void> {
     try {
-      await manager.insert(GroupMember, {
-        group_id: member.group_id,
-        user_id: member.user_id,
-        role: member.role,
-      });
+      await manager.save(GroupMember, member);
     } catch (e: unknown) {
-      if (isDuplicateKeyError(e, GROUP_MEMBERS_USER_UNIQUE)) {
-        throw new ConflictException(messages.otherClub);
-      }
-      if (isDuplicateKeyError(e, 'PRIMARY')) {
-        throw new ConflictException(messages.sameClub ?? messages.otherClub);
+      const err = e as { code?: string; errno?: number; driverError?: { code?: string } } | null;
+      if (
+        err?.code === 'ER_DUP_ENTRY' ||
+        err?.errno === 1062 ||
+        err?.driverError?.code === 'ER_DUP_ENTRY'
+      ) {
+        throw new ConflictException(conflictMessage);
       }
       throw e;
     }
@@ -157,7 +139,9 @@ export class GroupsService implements OnModuleInit {
     // 1인 1클럽 정책 (#169): 이미 소속 클럽이 있으면 신청 자체를 막는다.
     // PENDING 중복 검사보다 먼저 두어 가장 근본적인 사유를 보여 준다.
     if (await this.hasAnyMembership(params.requester_id)) {
-      throw new ConflictException(F1_ALREADY_IN_CLUB);
+      throw new ConflictException(
+        '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
+      );
     }
 
     // 동일 유저가 PENDING 상태로 이미 신청한 건이 있으면 차단
@@ -294,16 +278,6 @@ export class GroupsService implements OnModuleInit {
     const F2_CONFLICT =
       '신청자가 이미 다른 클럽에 가입되어 있어 승인할 수 없습니다. 신청을 반려해주세요.';
     const group = await this.withMembershipLock(req.requester_id, async (manager) => {
-      // #173 D3: 같은 신청을 동시에 두 번 승인하면 늦은 쪽은 순차 처리 때와 같은 400.
-      // PENDING일 때만 바뀌는 조건부 UPDATE로 신청을 선점한다 (실패 시 아래 전부와 함께 롤백).
-      const claimed = await manager.update(
-        GroupCreationRequest,
-        { id: req.id, status: CreationRequestStatus.PENDING },
-        { status: CreationRequestStatus.APPROVED },
-      );
-      if (!claimed.affected) {
-        throw new BadRequestException('이미 처리된 신청입니다.');
-      }
       if (await this.hasAnyMembershipTx(manager, req.requester_id)) {
         throw new ConflictException(F2_CONFLICT);
       }
@@ -316,19 +290,21 @@ export class GroupsService implements OnModuleInit {
       await manager.save(Group, created);
       await this.insertMemberOrConflict(
         manager,
-        { group_id: created.id, user_id: req.requester_id, role: GroupRole.OWNER },
-        { otherClub: F2_CONFLICT },
+        this.groupMemberRepository.create({
+          group_id: created.id,
+          user_id: req.requester_id,
+          role: GroupRole.OWNER,
+        }),
+        F2_CONFLICT,
       );
-      await manager.update(GroupCreationRequest, { id: req.id }, { approved_group_id: created.id });
-      // 계정 체험 시작(멱등)도 같은 트랜잭션: 실패하면 클럽·멤버·신청 변경과 함께 롤백 (#173)
-      await this.usersService.ensureClubTrialStarted(req.requester_id, manager);
+      req.status = CreationRequestStatus.APPROVED;
+      req.approved_group_id = created.id;
+      await manager.save(GroupCreationRequest, req);
       return created;
     });
-    // 커밋된 뒤에만 메모리 객체를 갱신한다 (롤백 시 PENDING 그대로)
-    req.status = CreationRequestStatus.APPROVED;
-    req.approved_group_id = group.id;
 
-    // 커밋 뒤 후속 처리: 배지·체험 알림·승인 알림 (롤백·409면 여기까지 오지 않는다)
+    // 커밋 뒤 후속 처리 (users row 잠금 해제 후): 계정 체험 시작(멱등)·배지·체험 알림
+    await this.usersService.ensureClubTrialStarted(req.requester_id);
     this.afterGroupCreated(req.requester_id, group);
 
     await this.notificationsService.create({
@@ -420,23 +396,18 @@ export class GroupsService implements OnModuleInit {
    * 플랫폼 관리자가 직접 만든 클럽은 곧바로 `active`, 그 외는 30일 체험판.
    */
   async createGroup(user_id: string, createData: Partial<Group>) {
-    // #173 (PRD D1-a): 플랫폼 관리자도 1인 1클럽. DB 유니크 제약이 관리자에게도 걸리므로
-    // 서비스에서 먼저 같은 F1 문구 409로 막는다. 클럽·OWNER·체험 시작을 한 트랜잭션으로 커밋.
-    const group = await this.withMembershipLock(user_id, async (manager) => {
-      if (await this.hasAnyMembershipTx(manager, user_id)) {
-        throw new ConflictException(F1_ALREADY_IN_CLUB);
-      }
-      const created = this.buildGroupEntity(user_id, createData);
-      await manager.save(Group, created);
-      await this.insertMemberOrConflict(
-        manager,
-        { group_id: created.id, user_id, role: GroupRole.OWNER },
-        { otherClub: F1_ALREADY_IN_CLUB },
-      );
-      // 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만 설정, 멱등)
-      await this.usersService.ensureClubTrialStarted(user_id, manager);
-      return created;
+    // 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만 설정, 멱등)
+    await this.usersService.ensureClubTrialStarted(user_id);
+
+    const group = this.buildGroupEntity(user_id, createData);
+    await this.groupRepository.save(group);
+
+    const member = this.groupMemberRepository.create({
+      group_id: group.id,
+      user_id,
+      role: GroupRole.OWNER,
     });
+    await this.groupMemberRepository.save(member);
 
     this.afterGroupCreated(user_id, group);
     return group;
@@ -955,15 +926,19 @@ export class GroupsService implements OnModuleInit {
       // 멤버 즉시 추가 (승인 생략)
       await this.insertMemberOrConflict(
         manager,
-        { group_id: group.id, user_id: userId, role: GroupRole.MEMBER },
-        { otherClub: OTHER_CLUB, sameClub: '이미 가입된 클럽입니다.' },
+        this.groupMemberRepository.create({
+          group_id: group.id,
+          user_id: userId,
+          role: GroupRole.MEMBER,
+        }),
+        OTHER_CLUB,
       );
-
-      // 계정 단위 클럽 체험 시작(멱등) — 멤버 추가와 같은 트랜잭션 (#173)
-      await this.usersService.ensureClubTrialStarted(userId, manager);
     });
 
-    // 커밋 뒤: 신규 멤버십 → 배지 평가 (실패해도 가입 흐름 차단 X)
+    // 계정 단위 클럽 체험 시작(멱등)
+    await this.usersService.ensureClubTrialStarted(userId);
+
+    // 신규 멤버십 → 배지 평가 (실패해도 가입 흐름 차단 X)
     void this.badgesService
       .checkAndAward(userId)
       .catch((err) => console.error('[Groups] 초대 코드 가입 후 배지 평가 실패:', err));
@@ -1081,35 +1056,34 @@ export class GroupsService implements OnModuleInit {
     // 동시 승인 대비로 신청자 잠금 트랜잭션 안에서 검사 → 상태 변경·멤버 추가를 한 번에 커밋한다.
     const F3_CONFLICT = '신청자가 이미 다른 클럽에 가입되어 있어 승인할 수 없습니다.';
     await this.withMembershipLock(request.user_id, async (manager) => {
-      // 상태 변경: PENDING일 때만 바뀌는 조건부 UPDATE (#173 D3).
-      // 같은 신청을 동시에 두 번 승인하면 늦은 쪽은 순차 처리 때와 같은 404.
-      const claimed = await manager.update(
-        GroupJoinRequest,
-        { id: request.id, group_id: groupId, status: JoinRequestStatus.PENDING },
-        { status: JoinRequestStatus.APPROVED },
-      );
-      if (!claimed.affected) {
-        throw new NotFoundException('가입 신청을 찾을 수 없습니다.');
-      }
-
       if (await this.hasAnyMembershipTx(manager, request.user_id)) {
         throw new ConflictException(F3_CONFLICT);
       }
 
+      // 상태 변경
+      request.status = JoinRequestStatus.APPROVED;
+      await manager.save(GroupJoinRequest, request);
+
       // 멤버 추가
       await this.insertMemberOrConflict(
         manager,
-        { group_id: groupId, user_id: request.user_id, role: GroupRole.MEMBER },
-        { otherClub: F3_CONFLICT },
+        this.groupMemberRepository.create({
+          group_id: groupId,
+          user_id: request.user_id,
+          role: GroupRole.MEMBER,
+        }),
+        F3_CONFLICT,
       );
-
-      // 신규 멤버의 계정 단위 클럽 체험 시작 (멱등) — 같은 트랜잭션 (#173)
-      await this.usersService.ensureClubTrialStarted(request.user_id, manager);
+    }).catch((e) => {
+      // 트랜잭션 롤백 시 메모리 객체도 PENDING으로 되돌린다
+      request.status = JoinRequestStatus.PENDING;
+      throw e;
     });
-    // 커밋된 뒤에만 메모리 객체를 갱신한다 (롤백 시 PENDING 그대로)
-    request.status = JoinRequestStatus.APPROVED;
 
-    // 커밋 뒤: 신규 멤버십 발생 → club_joined 배지 평가 (실패해도 승인 흐름 차단 X).
+    // 신규 멤버의 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만, 멱등)
+    await this.usersService.ensureClubTrialStarted(request.user_id);
+
+    // 신규 멤버십 발생 → club_joined 배지 평가 (실패해도 승인 흐름 차단 X).
     void this.badgesService
       .checkAndAward(request.user_id)
       .catch((err) => console.error('[Groups] 가입 승인 후 배지 평가 실패:', err));

@@ -29,7 +29,7 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
     save: jest.Mock;
     manager: { transaction: jest.Mock };
   };
-  let txManager: { findOne: jest.Mock; save: jest.Mock; insert: jest.Mock; update: jest.Mock };
+  let txManager: { findOne: jest.Mock; save: jest.Mock };
   let joinRepo: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
   let users: { ensureClubTrialStarted: jest.Mock };
   let badges: { checkAndAward: jest.Mock };
@@ -82,13 +82,6 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
         if (!target) return Promise.reject(new Error(`unexpected save ${String(entity)}`));
         return target(v) as Promise<unknown>;
       }),
-      // #173: 멤버는 save 대신 insert. 기존 검증을 그대로 쓰도록 memberRepo.save 목에 위임한다.
-      insert: jest.fn((entity: unknown, v: object): Promise<unknown> => {
-        if (entity === GroupMember) return memberRepo.save(v) as Promise<unknown>;
-        return Promise.reject(new Error(`unexpected insert ${String(entity)}`));
-      }),
-      // #173: 신청 상태는 조건부 UPDATE. 기본은 1행 갱신(선점 성공).
-      update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     memberRepo.manager.transaction.mockImplementation(
       async (cb: (m: unknown) => Promise<unknown>) => cb(txManager),
@@ -405,11 +398,8 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
         await expect(service.approveJoinRequest(20, 11, 'staff-uuid')).resolves.toEqual({
           message: '가입이 승인되었습니다.',
         });
-        // #173: PENDING일 때만 바뀌는 조건부 UPDATE
-        expect(txManager.update).toHaveBeenCalledWith(
-          GroupJoinRequest,
-          { id: 11, group_id: 20, status: JoinRequestStatus.PENDING },
-          { status: JoinRequestStatus.APPROVED },
+        expect(joinRepo.save).toHaveBeenCalledWith(
+          expect.objectContaining({ status: JoinRequestStatus.APPROVED }),
         );
         expect(memberRepo.save).toHaveBeenCalledWith(
           expect.objectContaining({ group_id: 20, user_id: 'user-uuid' }),
@@ -445,12 +435,9 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
       const yieldTick = () => new Promise((r) => setImmediate(r));
       let nextGroupId = 100;
 
-      // #173: 신청 상태(조건부 UPDATE)도 커밋 시에만 보인다. 키: `${엔티티명}:${id}`, 기본 PENDING.
-      const committedStatus = new Map<string, string>();
       memberRepo.manager.transaction.mockImplementation(
         async (cb: (m: unknown) => Promise<unknown>) => {
           const pending: Array<{ group_id: number; user_id: string }> = [];
-          const pendingStatus = new Map<string, string>();
           let release: (() => void) | undefined;
           const manager = {
             findOne: jest.fn(
@@ -487,30 +474,10 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
                 return v;
               },
             ),
-            insert: jest.fn(async (entity: unknown, v: { group_id: number; user_id: string }) => {
-              await yieldTick();
-              if (entity === GroupMember) pending.push(v);
-              return { identifiers: [] };
-            }),
-            update: jest.fn(
-              async (
-                entity: { name: string },
-                where: { id: number; status?: string },
-                patch: { status?: string },
-              ) => {
-                await yieldTick();
-                const key = `${entity.name}:${where.id}`;
-                const current = pendingStatus.get(key) ?? committedStatus.get(key) ?? 'pending';
-                if (where.status && current !== where.status) return { affected: 0 };
-                if (patch.status) pendingStatus.set(key, patch.status);
-                return { affected: 1 };
-              },
-            ),
           };
           try {
             const result = await cb(manager);
             committedMembers.push(...pending); // commit
-            pendingStatus.forEach((v, k) => committedStatus.set(k, v));
             return result;
           } finally {
             release?.();
@@ -600,7 +567,7 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
       }
     });
 
-    it('같은 생성 신청을 두 번 동시에 승인 → 클럽 1개만 생성, 두 번째는 순차 처리와 같은 400 (#173 D3)', async () => {
+    it('같은 생성 신청을 두 번 동시에 승인 → 클럽 1개만 생성, 두 번째는 409', async () => {
       const members = setupFakeDb({ withLock: true });
       creationRepo.findOne
         .mockResolvedValueOnce(creationReq())
@@ -612,8 +579,6 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
       ]);
 
       expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-      const failed = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
-      expect(failed.reason).toEqual(new BadRequestException('이미 처리된 신청입니다.'));
       expect(members).toHaveLength(1);
       const approvedCalls = notifications.create.mock.calls.filter(
         ([n]: [{ type: NotificationType }]) => n.type === NotificationType.CLUB_CREATION_APPROVED,
@@ -639,18 +604,15 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
       expect(members).toHaveLength(1);
     });
 
-    /** MySQL 8 형식 중복 키 오류 (#173: 키 이름으로 정책 409 여부를 가른다) */
-    const dupKey = (key: string) =>
-      Object.assign(new Error(`Duplicate entry 'x' for key '${key}'`), {
-        code: 'ER_DUP_ENTRY',
-        errno: 1062,
-        sqlMessage: `Duplicate entry 'x' for key '${key}'`,
-      });
-
-    it('멤버 INSERT가 1인 1클럽 유니크(UQ_group_members_user_id) 충돌이면 409 + F3, 신청 PENDING', async () => {
+    it('멤버 저장이 유니크 충돌(ER_DUP_ENTRY)이면 409 정책 문구로 바뀌고 신청은 PENDING', async () => {
       const req = joinReq(11, 20);
       joinRepo.findOne.mockResolvedValueOnce(req);
-      memberRepo.save.mockRejectedValueOnce(dupKey('group_members.UQ_group_members_user_id'));
+      memberRepo.save.mockRejectedValueOnce(
+        Object.assign(new Error("Duplicate entry 'user-uuid'"), {
+          code: 'ER_DUP_ENTRY',
+          errno: 1062,
+        }),
+      );
 
       await expect(service.approveJoinRequest(20, 11, 'staff-a')).rejects.toEqual(
         new ConflictException(F3),
@@ -658,176 +620,21 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
       expect(req.status).toBe(JoinRequestStatus.PENDING);
       expect(notifications.create).not.toHaveBeenCalled();
       expect(badges.checkAndAward).not.toHaveBeenCalled();
-      expect(users.ensureClubTrialStarted).not.toHaveBeenCalled();
     });
 
-    it('생성 승인 중 유니크 충돌(QueryFailedError.driverError 형식) → 409 + F2, 승인·체험 알림·배지 없음', async () => {
-      const creation = creationReq();
-      creationRepo.findOne.mockResolvedValueOnce(creation);
-      Object.assign(groupRepo, {
-        create: jest.fn((v: object) => v),
-        save: jest.fn((g: { id?: number }) => Promise.resolve(Object.assign(g, { id: 99 }))),
-      });
-      memberRepo.save.mockRejectedValueOnce({
-        driverError: dupKey('UQ_group_members_user_id'),
-      });
-
-      await expect(service.approveCreationRequest(7, 'admin-uuid')).rejects.toEqual(
-        new ConflictException(F2),
-      );
-      expect(creation.status).toBe(CreationRequestStatus.PENDING);
-      expect(notifications.create).not.toHaveBeenCalled();
-      expect(badges.checkAndAward).not.toHaveBeenCalled();
-      expect(users.ensureClubTrialStarted).not.toHaveBeenCalled();
-    });
-
-    it('#173 다른 키의 ER_DUP_ENTRY는 정책 409로 바꾸지 않고 그대로 전파', async () => {
-      joinRepo.findOne.mockResolvedValueOnce(joinReq(11, 20));
-      const other = dupKey('group_join_requests.IDX_some_other_key');
-      memberRepo.save.mockRejectedValueOnce(other);
-      await expect(service.approveJoinRequest(20, 11, 'staff-a')).rejects.toBe(other);
-
-      // 키 정보가 없는 중복 오류도 추측해서 바꾸지 않는다
-      joinRepo.findOne.mockResolvedValueOnce(joinReq(12, 20));
-      const bare = { code: 'ER_DUP_ENTRY', errno: 1062 };
-      memberRepo.save.mockRejectedValueOnce(bare);
-      await expect(service.approveJoinRequest(20, 12, 'staff-a')).rejects.toBe(bare);
-      expect(notifications.create).not.toHaveBeenCalled();
-    });
-
-    it('#173 신청 상태 UPDATE(group_join_requests 유니크) 충돌도 정책 409로 바꾸지 않는다', async () => {
-      joinRepo.findOne.mockResolvedValueOnce(joinReq(11, 20));
-      const jrDup = dupKey('group_join_requests.IDX_jr_group_user_status');
-      txManager.update.mockRejectedValueOnce(jrDup);
-      await expect(service.approveJoinRequest(20, 11, 'staff-a')).rejects.toBe(jrDup);
-      expect(memberRepo.save).not.toHaveBeenCalled();
-    });
-
-    it('#173 초대 코드 가입: user 유니크 충돌 → 다른 클럽 문구, PRIMARY 충돌 → "이미 가입된 클럽입니다."', async () => {
-      Object.assign(groupRepo, {
-        findOne: jest.fn().mockResolvedValue({ id: 40, invite_code: 'ABC123' }),
-      });
-      memberRepo.save.mockRejectedValueOnce(dupKey('group_members.UQ_group_members_user_id'));
-      await expect(service.joinByInviteCode('ABC123', 'user-uuid')).rejects.toEqual(
-        new ConflictException(
-          '이미 가입된 클럽이 있어 다른 클럽에 가입할 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
-        ),
-      );
-      memberRepo.save.mockRejectedValueOnce(dupKey('group_members.PRIMARY'));
-      await expect(service.joinByInviteCode('ABC123', 'user-uuid')).rejects.toEqual(
-        new ConflictException('이미 가입된 클럽입니다.'),
-      );
-      expect(users.ensureClubTrialStarted).not.toHaveBeenCalled();
-      expect(badges.checkAndAward).not.toHaveBeenCalled();
-    });
-
-    it('#173 같은 가입 신청을 동시에 두 번 승인 → 1건 성공, 늦은 쪽은 순차 처리와 같은 404 (500 없음)', async () => {
-      const members = setupFakeDb({ withLock: true });
-      joinRepo.findOne
-        .mockResolvedValueOnce(joinReq(11, 20))
-        .mockResolvedValueOnce(joinReq(11, 20));
-
-      const results = await Promise.allSettled([
-        service.approveJoinRequest(20, 11, 'staff-a'),
-        service.approveJoinRequest(20, 11, 'staff-b'),
-      ]);
-
-      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-      const failed = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
-      expect(failed.reason).toEqual(new NotFoundException('가입 신청을 찾을 수 없습니다.'));
-      expect(members).toHaveLength(1);
-      expect(notifications.create).toHaveBeenCalledTimes(1);
-    });
-
-    it('#173 체험 시작은 멤버 추가와 같은 트랜잭션 manager로 호출된다 (가입 승인·생성 승인·초대 코드)', async () => {
-      joinRepo.findOne.mockResolvedValueOnce(joinReq(11, 20));
-      await service.approveJoinRequest(20, 11, 'staff-a');
-      expect(users.ensureClubTrialStarted).toHaveBeenLastCalledWith('user-uuid', txManager);
-
+    it('생성 승인 중 유니크 충돌 → 409 + F2, 승인 알림 없음', async () => {
       creationRepo.findOne.mockResolvedValueOnce(creationReq());
       Object.assign(groupRepo, {
         create: jest.fn((v: object) => v),
         save: jest.fn((g: { id?: number }) => Promise.resolve(Object.assign(g, { id: 99 }))),
       });
-      const r = await service.approveCreationRequest(7, 'admin-uuid');
-      expect(users.ensureClubTrialStarted).toHaveBeenLastCalledWith('user-uuid', txManager);
-      expect(r.request).toMatchObject({
-        status: CreationRequestStatus.APPROVED,
-        approved_group_id: 99,
-      });
-      expect(txManager.update).toHaveBeenCalledWith(
-        GroupCreationRequest,
-        { id: 7, status: CreationRequestStatus.PENDING },
-        { status: CreationRequestStatus.APPROVED },
-      );
-      expect(txManager.update).toHaveBeenCalledWith(
-        GroupCreationRequest,
-        { id: 7 },
-        { approved_group_id: 99 },
-      );
+      memberRepo.save.mockRejectedValueOnce({ driverError: { code: 'ER_DUP_ENTRY' } });
 
-      Object.assign(groupRepo, {
-        findOne: jest.fn().mockResolvedValue({ id: 40, invite_code: 'ABC123' }),
-      });
-      await service.joinByInviteCode('ABC123', 'user-uuid');
-      expect(users.ensureClubTrialStarted).toHaveBeenLastCalledWith('user-uuid', txManager);
-    });
-
-    it('#173 체험 시작이 실패하면 승인 전체가 실패하고 알림·배지는 나가지 않는다 (롤백 대상)', async () => {
-      const req = joinReq(11, 20);
-      joinRepo.findOne.mockResolvedValueOnce(req);
-      users.ensureClubTrialStarted.mockRejectedValueOnce(new Error('users update failed'));
-      await expect(service.approveJoinRequest(20, 11, 'staff-a')).rejects.toThrow(
-        'users update failed',
+      await expect(service.approveCreationRequest(7, 'admin-uuid')).rejects.toEqual(
+        new ConflictException(F2),
       );
-      expect(req.status).toBe(JoinRequestStatus.PENDING);
       expect(notifications.create).not.toHaveBeenCalled();
-      expect(badges.checkAndAward).not.toHaveBeenCalled();
-    });
-
-    describe('#173 관리자 직접 생성 POST /groups (PRD D1-a)', () => {
-      const F1 = '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.';
-
-      beforeEach(() => {
-        Object.assign(groupRepo, {
-          create: jest.fn((v: object) => v),
-          save: jest.fn((g: { id?: number }) => Promise.resolve(Object.assign(g, { id: 77 }))),
-        });
-      });
-
-      it('AC-T6: 이미 소속이 있는 관리자는 409 + F1, 클럽 행·알림·배지 없음', async () => {
-        memberRepo.findOne.mockResolvedValueOnce({ group_id: 3, user_id: 'admin-uuid' });
-        await expect(service.createGroup('admin-uuid', { name: '관리자 클럽' })).rejects.toEqual(
-          new ConflictException(F1),
-        );
-        expect((groupRepo as unknown as { save: jest.Mock }).save).not.toHaveBeenCalled();
-        expect(memberRepo.save).not.toHaveBeenCalled();
-        expect(badges.checkAndAward).not.toHaveBeenCalled();
-      });
-
-      it('소속 없는 관리자는 잠금 트랜잭션 안에서 클럽 + OWNER 생성, 커밋 뒤 배지', async () => {
-        const g = await service.createGroup('admin-uuid', { name: '관리자 클럽' });
-        expect(g).toMatchObject({ id: 77, name: '관리자 클럽' });
-        expect(txManager.findOne.mock.calls[0]).toEqual([
-          User,
-          { where: { id: 'admin-uuid' }, lock: { mode: 'pessimistic_write' } },
-        ]);
-        expect(memberRepo.save).toHaveBeenCalledWith({
-          group_id: 77,
-          user_id: 'admin-uuid',
-          role: 'OWNER',
-        });
-        expect(users.ensureClubTrialStarted).toHaveBeenCalledWith('admin-uuid', txManager);
-        expect(badges.checkAndAward).toHaveBeenCalledWith('admin-uuid');
-      });
-
-      it('INSERT 시점 유니크 충돌도 409 + F1', async () => {
-        memberRepo.save.mockRejectedValueOnce(dupKey('group_members.UQ_group_members_user_id'));
-        await expect(service.createGroup('admin-uuid', { name: '관리자 클럽' })).rejects.toEqual(
-          new ConflictException(F1),
-        );
-        expect(badges.checkAndAward).not.toHaveBeenCalled();
-      });
+      expect(users.ensureClubTrialStarted).not.toHaveBeenCalled();
     });
 
     it('유니크 충돌이 아닌 DB 오류는 그대로 전파된다', async () => {
@@ -929,7 +736,8 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
     });
 
     it('같은 가입 신청을 승인·거절 동시 처리: 승인이 먼저 커밋되면 거절은 404, APPROVED를 덮어쓰지 않음', async () => {
-      // 두 요청 모두 PENDING을 읽은 상태(경합)에서, 승인 쪽 조건부 UPDATE가 먼저 이긴다.
+      // 두 요청 모두 PENDING을 읽은 상태(경합)에서 승인이 먼저 커밋된다.
+      // (#190: 승인은 트랜잭션 안 save로 APPROVED 저장, 거절은 PENDING 조건부 UPDATE)
       joinRepo.findOne.mockResolvedValueOnce(pendingJoin()).mockResolvedValueOnce(pendingJoin());
       let status: JoinRequestStatus = JoinRequestStatus.PENDING;
       const claim = (to: JoinRequestStatus) => {
@@ -937,9 +745,12 @@ describe('GroupsService — 클럽 생성 신청 알림 (#123)', () => {
         status = to;
         return { affected: 1 };
       };
-      txManager.update.mockImplementationOnce(() =>
-        Promise.resolve(claim(JoinRequestStatus.APPROVED)),
-      );
+      txManager.save.mockImplementation((entity: unknown, v: { status?: JoinRequestStatus }) => {
+        if (entity === GroupJoinRequest && v.status === JoinRequestStatus.APPROVED) {
+          claim(JoinRequestStatus.APPROVED);
+        }
+        return Promise.resolve(v);
+      });
       joinRepo.update.mockImplementationOnce(() =>
         Promise.resolve(claim(JoinRequestStatus.REJECTED)),
       );

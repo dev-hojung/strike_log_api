@@ -3,6 +3,9 @@
 `src/migrations/`는 개발 AI가 파일을 만들 수 없는 잠금 경로라, 아래 내용을 대표가 그대로
 `src/migrations/1809000000000-AddUniqueUserIdToGroupMembers.ts`로 저장한다.
 
+> 2026-12-07 검증: 아래 코드를 저장소 밖 임시 폴더에서 `tsc --strict`로 컴파일(오류 0)하고, 가짜 QueryRunner로
+> 중복 2명→오류·쓰기 0건 / 중복 0→`CREATE UNIQUE INDEX` / down(FK 인덱스 있음→DROP만, 없음→일반 인덱스 생성 후 DROP)을 확인했다. 실제 MySQL 적용은 테스트 DB 준비 후.
+
 - 번호 1809: #171 초안(`docs/171-migration-draft.md`)이 1808을 쓴다. #171을 먼저 넣고 그 다음 번호를 쓴다.
   #171을 넣지 않는다면 번호만 바뀌어도 동작은 같다(클래스 이름의 숫자도 같이 바꾼다).
 - 코드(`group-member.entity.ts`의 `@Index('UQ_group_members_user_id')`, `groups.service.ts`의 409 변환)는
@@ -62,6 +65,7 @@ export class AddUniqueUserIdToGroupMembers1809000000000 implements MigrationInte
 1. `migration:show` → `[ ] AddUniqueUserIdToGroupMembers1809000000000` 확인
 2. `migration:run` → `SHOW INDEX`(통합 스펙 AC-M1이 확인) → `migration:revert` → `migration:run` (AC-M3 왕복)
 3. `STRIKE_LOG_MYSQL_INT=1 npx jest --ci src/groups/groups.service.membership.mysql-int.spec.ts --runInBand`
+   (시나리오 AC-T2 (a)~(e), #173 QA (f) 가입 승인·거절 동시, (g) 생성 승인·반려 동시, 각 20회. 결과 원문을 보고서에 보관)
 4. AC-T3(테스트 유효성): `migration:revert`로 1809만 되돌린 상태에서 3을 다시 실행 →
    `AC-M1 스키마`와 `AC-T3 DB 제약` 2건이 **실패**해야 정상(제약이 실제로 경쟁을 막고 있다는 증거). 확인 뒤 `migration:run`.
 5. AC-M2(중복 시 중단): 대표가 테스트 DB에서 1809를 revert하고 같은 user_id로 group_members 2행을 넣은 뒤

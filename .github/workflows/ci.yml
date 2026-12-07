@@ -1,0 +1,41 @@
+# #176 단위 테스트 자동 검사 (tsc + jest)
+# - DB·비밀값·.env 없이 실행한다. mysql-int spec은 STRIKE_LOG_MYSQL_INT 미설정 시 자동 skip.
+# - e2e(test:e2e)는 DB가 필요해 실행하지 않는다.
+# - 무료 Actions 분량을 아끼려고 Node 1개 버전 + npm 캐시 + 이전 실행 취소를 쓴다.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Unit tests
+        run: npx jest --ci

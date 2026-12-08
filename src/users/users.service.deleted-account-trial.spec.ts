@@ -8,8 +8,10 @@ import {
   DELETED_ACCOUNT_TRIAL_RETENTION_MS,
   canonicalEmailForTrial,
   hashEmailForTrial,
+  isDeletedAccountTrialTableReady,
   resetDeletedAccountHashWarningForTest,
   resolveDeletedAccountHashKey,
+  resolveDeletedAccountTrialKey,
 } from './deleted-account-hash';
 import { DeletedAccountTrialCleanupService } from './deleted-account-trial-cleanup.service';
 
@@ -486,6 +488,110 @@ describe('#209 탈퇴 계정 클럽 체험 기록', () => {
       };
       expect(await cleanupOn(db).purgeExpired(now)).toBe(1);
       expect(db.trials.map((r) => r.email_hash[0])).toEqual(['a']);
+    });
+  });
+
+  describe('보관 테이블 없음 가드 (#209 QA 문제 1·2)', () => {
+    /** hasTable 결과를 바꿀 수 있는 파기 서비스 (메모리 db 공유) */
+    function cleanupWithTable(
+      db: { trials: DeletedAccountTrial[] },
+      state: { exists: boolean | Error },
+    ) {
+      const svc = cleanupOn(db);
+      const released = jest.fn();
+      (svc as any).trials.manager = {
+        connection: {
+          createQueryRunner: () => ({
+            hasTable: jest.fn(async (name: string) => {
+              expect(name).toBe('deleted_account_trials');
+              if (state.exists instanceof Error) throw state.exists;
+              return state.exists;
+            }),
+            release: released,
+          }),
+        },
+      };
+      return { svc, released };
+    }
+
+    it('테이블이 있으면 켜진 상태 유지, QueryRunner는 반환', async () => {
+      const { db } = makeService();
+      const { svc, released } = cleanupWithTable(db, { exists: true });
+      await svc.onModuleInit();
+      expect(isDeletedAccountTrialTableReady()).toBe(true);
+      expect(resolveDeletedAccountTrialKey()).toBe(KEY);
+      expect(released).toHaveBeenCalledTimes(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('키가 있어도 테이블이 없으면 꺼짐: 탈퇴 성공·upsert 없음, 가입은 보관 테이블 조회 없음, error 1줄', async () => {
+      const { service, db, manager } = makeService();
+      const { svc } = cleanupWithTable(db, { exists: false });
+      await svc.onModuleInit();
+      expect(isDeletedAccountTrialTableReady()).toBe(false);
+      expect(resolveDeletedAccountTrialKey()).toBeNull();
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(String(errorSpy.mock.calls[0][0])).toContain('deleted_account_trials');
+
+      const id = seedUser(db, 'nt@x.com', trialEndingAt(new Date(Date.now() + 5 * DAY)));
+      await service.deleteMe(id);
+      expect(db.users).toHaveLength(0);
+      expect(manager.upsert).not.toHaveBeenCalled();
+
+      await service.signup('nt@x.com', 'Passw0rd!', undefined, {}, '123456');
+      expect(db.users[0].club_trial_started_at).toBeUndefined();
+      expect(
+        manager.findOne.mock.calls.some(([entity]: any[]) => entity === DeletedAccountTrial),
+      ).toBe(false);
+      expectNoSecretsInLogs('nt@x.com');
+    });
+
+    it('키도 테이블도 없으면 error 없이 warn만', async () => {
+      delete process.env[DELETED_ACCOUNT_HASH_KEY_ENV];
+      const { db } = makeService();
+      const { svc } = cleanupWithTable(db, { exists: false });
+      await svc.onModuleInit();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(2); // 키 없음 1 + 테이블 없음 1
+    });
+
+    it('테이블이 없으면 크론은 삭제 쿼리 없이 0, error 로그 없음', async () => {
+      const db = { trials: [] as DeletedAccountTrial[] };
+      const { svc } = cleanupWithTable(db, { exists: false });
+      await svc.onModuleInit();
+      errorSpy.mockClear();
+      const qb = jest.spyOn((svc as any).trials, 'createQueryBuilder');
+      expect(await svc.purgeExpired()).toBe(0);
+      expect(qb).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('나중에 테이블이 생기면 크론이 다시 확인해 기능을 켠다', async () => {
+      const now = new Date();
+      const db = {
+        trials: [
+          {
+            email_hash: 'z'.repeat(64),
+            deleted_at: new Date(now.getTime() - DELETED_ACCOUNT_TRIAL_RETENTION_MS - DAY),
+          },
+        ] as any[],
+      };
+      const state = { exists: false as boolean | Error };
+      const { svc } = cleanupWithTable(db, state);
+      await svc.onModuleInit();
+      expect(resolveDeletedAccountTrialKey()).toBeNull();
+      state.exists = true;
+      expect(await svc.purgeExpired(now)).toBe(1);
+      expect(isDeletedAccountTrialTableReady()).toBe(true);
+      expect(resolveDeletedAccountTrialKey()).toBe(KEY);
+    });
+
+    it('테이블 확인 자체가 실패하면(DB 오류) 기능만 끄고 throw하지 않는다', async () => {
+      const { db } = makeService();
+      const { svc } = cleanupWithTable(db, { exists: new Error('conn refused') });
+      await expect(svc.onModuleInit()).resolves.toBeUndefined();
+      expect(isDeletedAccountTrialTableReady()).toBe(false);
+      expect(resolveDeletedAccountTrialKey()).toBeNull();
     });
   });
 });

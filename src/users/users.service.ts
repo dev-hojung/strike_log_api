@@ -30,7 +30,7 @@ import { DeletedAccountTrial } from './entities/deleted-account-trial.entity';
 import {
   DELETED_ACCOUNT_TRIAL_RETENTION_MS,
   hashEmailForTrial,
-  resolveDeletedAccountHashKey,
+  resolveDeletedAccountTrialKey,
 } from './deleted-account-hash';
 
 /** 계정당 1회 클럽 무료 체험 기간 (30일). ensureClubTrialStarted·탈퇴 기록(#209)이 같이 쓴다. */
@@ -139,8 +139,8 @@ export class UsersService {
       nickname: nickname || email.split('@')[0], // 닉네임 미입력 시 이메일 아이디 사용
     });
 
-    // #209: 탈퇴 계정 체험 기록 대조용 해시. 키가 없으면 대조하지 않는다.
-    const trialKey = resolveDeletedAccountHashKey();
+    // #209: 탈퇴 계정 체험 기록 대조용 해시. 키나 보관 테이블이 없으면 대조하지 않는다.
+    const trialKey = resolveDeletedAccountTrialKey();
     const emailHash = trialKey ? hashEmailForTrial(email, trialKey) : null;
     let trialRestored = false;
 
@@ -460,12 +460,12 @@ export class UsersService {
    * #209 보관 예외: 클럽 체험을 시작한 일반 계정은 재가입 체험 중복 방지를 위해
    * 이메일 HMAC 해시·체험 시작/만료 시각·탈퇴 시각만 `deleted_account_trials`에 12개월 보관한다
    * (같은 트랜잭션, 실패 시 전체 롤백).
-   * 키(DELETED_ACCOUNT_HASH_KEY)가 없으면 보관하지 않고 탈퇴만 진행한다.
+   * 키(DELETED_ACCOUNT_HASH_KEY)가 없거나 보관 테이블이 없으면(마이그레이션 미반영) 보관하지 않고 탈퇴만 진행한다.
    *
    * @throws NotFoundException 대상 사용자가 존재하지 않을 때
    */
   async deleteMe(userId: string): Promise<void> {
-    const trialKey = resolveDeletedAccountHashKey();
+    const trialKey = resolveDeletedAccountTrialKey();
     await this.dataSource.transaction(async (manager) => {
       const user = await manager.findOne(User, {
         where: { id: userId },

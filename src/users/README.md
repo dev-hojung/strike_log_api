@@ -67,7 +67,8 @@
 - **해시 입력 정규화**(`canonicalEmailForTrial`): 공백·소문자 → `+태그` 제거(모든 도메인) → gmail.com·googlemail.com은 점 제거·gmail.com으로 통일. users.email 저장값은 바꾸지 않는다.
 - **파기**: `DeletedAccountTrialCleanupService` 매일 04:40, `deleted_at < now − 365일` 삭제. 키가 없어도 돈다.
 - **키**: `DELETED_ACCOUNT_HASH_KEY`(32바이트 이상 무작위 권장, JWT_SECRET과 별도). 없으면 보관·대조를 건너뛰고 시작 시 경고 1회. **키를 바꾸면 기존 기록은 매칭되지 않는다(사실상 초기화).** 키는 별도로 백업한다.
-- **켜는 순서**: 마이그레이션 포함 배포(키 없음 = 꺼짐) → 개정 방침 게시 → 키 설정. 테이블 없이 키만 설정하면 체험을 쓴 계정의 탈퇴가 실패한다.
+- **켜는 순서**: 마이그레이션 포함 배포(키 없음 = 꺼짐) → 개정 방침 게시 → 키 설정.
+- **테이블 없음 가드**: 서버 시작 시 `deleted_account_trials` 테이블을 확인한다. 없으면 키가 있어도 보관·대조를 끄고(탈퇴·가입은 정상), 키가 설정돼 있으면 error 1줄을 남긴다. 파기 크론은 테이블이 없는 동안 쿼리 없이 건너뛰고, 돌 때마다 다시 확인해 테이블이 생기면 자동으로 켠다.
 - **한계**: 다른 이메일로 가입하는 우회는 막지 않는다.
 - 로그에는 `deleted_account_trial stored`, `signup trial_restored=true`, `purged=N`만 남긴다(이메일·해시 없음).
 

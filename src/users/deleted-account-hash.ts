@@ -38,9 +38,36 @@ export function resolveDeletedAccountHashKey(
   return null;
 }
 
-/** 테스트 전용: 경고 1회 기록을 초기화한다. */
+/** 보관 테이블 이름 (마이그레이션 1808000000000-CreateDeletedAccountTrials와 같아야 한다). */
+export const DELETED_ACCOUNT_TRIALS_TABLE = 'deleted_account_trials';
+
+/**
+ * 보관 테이블 존재 여부 (#209 QA 문제 1·2 완화).
+ * 서버 시작 시 `DeletedAccountTrialCleanupService.onModuleInit`이 실제 DB를 보고 확정한다.
+ * 테이블이 없으면(마이그레이션 미반영) 키가 있어도 보관·대조를 끈다 → 탈퇴가 "테이블 없음"으로 롤백되지 않는다.
+ * 확인 전 기본값은 true(단위 테스트·기존 동작). 확인 실패(DB 오류)는 false로 둔다(기능만 꺼짐).
+ */
+let tableReady = true;
+
+export function setDeletedAccountTrialTableReady(ready: boolean): void {
+  tableReady = ready;
+}
+
+export function isDeletedAccountTrialTableReady(): boolean {
+  return tableReady;
+}
+
+/** 탈퇴 보관·가입 대조에 쓸 키. 키가 없거나 보관 테이블이 없으면 null(기능 꺼짐). */
+export function resolveDeletedAccountTrialKey(): string | null {
+  const key = resolveDeletedAccountHashKey();
+  if (!key || !tableReady) return null;
+  return key;
+}
+
+/** 테스트 전용: 경고 1회 기록과 테이블 상태를 초기화한다. */
 export function resetDeletedAccountHashWarningForTest(): void {
   warned = false;
+  tableReady = true;
 }
 
 /**

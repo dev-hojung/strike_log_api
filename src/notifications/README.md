@@ -111,8 +111,8 @@ GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
    - 가입 신청: 클럽 관리자에게 `CLUB_JOIN_REQUEST` 알림
    - 승인: 신청자에게 `CLUB_JOIN_APPROVED` 알림
    - 거부: 신청자에게 `CLUB_JOIN_REJECTED` 알림
-   - 클럽 생성 신청: 관리자에게 `CLUB_CREATION_REQUEST` 알림
-   - 승인/거부: 신청자에게 `CLUB_CREATION_APPROVED` / `CLUB_CREATION_REJECTED` 알림
+   - 클럽 생성(#206 즉시 생성): 생성자에게 `CLUB_CREATION_APPROVED`("클럽 생성 완료"). 관리자 `CLUB_CREATION_REQUEST`는 더 이상 새로 보내지 않음(미처리 PENDING 재알림에만 사용)
+   - 기존 PENDING 승인/거부: 신청자에게 `CLUB_CREATION_APPROVED` / `CLUB_CREATION_REJECTED` 알림
 
 3. **클럽 체험 기간 만료** (`src/groups/trial-reminder.service.ts`)
    - 체험 기간 만료 임박: 클럽원에게 `CLUB_TRIAL_EXPIRING_SOON` 알림

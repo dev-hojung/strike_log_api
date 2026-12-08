@@ -101,12 +101,17 @@ export class GroupsController {
   }
 
   // ──────────────────────────────────────
-  //  클럽 생성 신청 승인제 (creation-requests)
+  //  클럽 생성 (creation-requests)
+  //  #206: 승인제 폐지 → POST 시 즉시 생성. 승인·반려·취소 API는 기존 PENDING 정리용으로 유지
   // ──────────────────────────────────────
   // 주의: NestJS 라우트 매칭은 정의 순서를 따르므로
   // `@Get(':id')` 이전에 정의해야 한다.
 
-  @ApiOperation({ summary: '클럽 생성 신청' })
+  @ApiOperation({
+    summary: '클럽 생성(즉시)',
+    description:
+      '관리자 승인 없이 즉시 클럽을 만들고 요청자를 OWNER로 등록한다. 응답은 신청 row(status=approved, approved_group_id). 1인 1클럽·이름 중복·24시간 2회 제한 위반 시 409.',
+  })
   @ApiBody({
     schema: {
       type: 'object',

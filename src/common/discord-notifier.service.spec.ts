@@ -14,7 +14,7 @@ const ENV_KEYS = [
   'DISCORD_CLUB_REQUEST_MENTION',
 ];
 
-describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => {
+describe('DiscordNotifierService — 클럽 채널 (#123·#206)', () => {
   const saved: Record<string, string | undefined> = {};
   let fetchMock: jest.Mock;
 
@@ -34,8 +34,8 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
     }
   });
 
-  const req = {
-    id: 7,
+  const club = {
+    groupId: 7,
     name: '@everyone 테스트 *클럽*',
     description: 'a'.repeat(300),
     activityRegion: '서울 강남구',
@@ -53,7 +53,7 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
     process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
     process.env.DISCORD_INQUIRY_WEBHOOK_URL = 'https://discord.test/inquiry';
     const svc = new DiscordNotifierService();
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe('https://discord.test/club');
   });
@@ -62,28 +62,38 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
     process.env.DISCORD_INQUIRY_WEBHOOK_URL = 'https://discord.test/inquiry';
     const svc = new DiscordNotifierService();
     expect(svc.clubRequestEnabled).toBe(true);
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
     expect(fetchMock.mock.calls[0][0]).toBe('https://discord.test/inquiry');
   });
 
   it('AC-3: 둘 다 없으면 비활성화되고 아무것도 보내지 않는다', async () => {
     const svc = new DiscordNotifierService();
     expect(svc.clubRequestEnabled).toBe(false);
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
     await svc.notifyClubCreationReminder([{ id: 1, name: 'x', createdAt: new Date() }]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('AC-12·13: 개인정보 없음, @everyone 무력화, 멘션은 설정된 ID로만 제한', async () => {
+  it('#206: 생성 알림 embed — 제목·안내 문구, 처리 경로 없음, 멘션 설정돼 있어도 멘션하지 않음', async () => {
     process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
     process.env.DISCORD_CLUB_REQUEST_MENTION = '<@123456>';
     const svc = new DiscordNotifierService();
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
 
     const p = lastPayload();
-    expect(p.content).toBe('<@123456>');
-    expect(p.allowed_mentions).toEqual({ parse: [], users: ['123456'], roles: [] });
+    expect(p.content).toBeUndefined();
+    expect(p.allowed_mentions).toEqual({ parse: [], users: [], roles: [] });
+    expect(p.embeds[0].title).toBe('🎳 새 클럽 생성됨 #7');
+    expect(p.embeds[0].description).toBe('자동 생성 · 별도 조치 필요 없음');
+    expect(JSON.stringify(p)).not.toMatch(/처리:|관리자 도구|승인/);
+  });
 
+  it('#206·AC-12·13: 개인정보 없음, @everyone 무력화, 마크다운 이스케이프, 소개 200자 제한', async () => {
+    process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
+    const svc = new DiscordNotifierService();
+    await svc.notifyClubCreated(club);
+
+    const p = lastPayload();
     const name = p.embeds[0].fields.find((f) => f.name === '클럽 이름')!.value;
     expect(name).not.toContain('@everyone');
     expect(name).toContain(`@${ZERO_WIDTH_SPACE}everyone`);
@@ -93,7 +103,7 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
     expect(desc.length).toBeLessThanOrEqual(201);
 
     const fieldNames = p.embeds[0].fields.map((f) => f.name);
-    expect(fieldNames).toEqual(['클럽 이름', '활동 지역', '소개', '신청 시각']);
+    expect(fieldNames).toEqual(['클럽 이름', '활동 지역', '소개', '생성 시각']);
     const raw = JSON.stringify(p);
     expect(raw).not.toMatch(/email|이메일|닉네임|requester/i);
   });
@@ -101,17 +111,17 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
   it('멘션 미설정이어도 allowed_mentions.parse=[] 로 전체 멘션을 막는다', async () => {
     process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
     const svc = new DiscordNotifierService();
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
     const p = lastPayload();
     expect(p.content).toBeUndefined();
     expect(p.allowed_mentions).toEqual({ parse: [], users: [], roles: [] });
   });
 
-  it('같은 신청 ID는 한 번만 보낸다', async () => {
+  it('같은 클럽 ID는 한 번만 보낸다', async () => {
     process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
     const svc = new DiscordNotifierService();
-    await svc.notifyClubCreationRequest(req);
-    await svc.notifyClubCreationRequest(req);
+    await svc.notifyClubCreated(club);
+    await svc.notifyClubCreated(club);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -119,10 +129,10 @@ describe('DiscordNotifierService — 클럽 생성 신청 채널 (#123)', () => 
     process.env.DISCORD_CLUB_REQUEST_WEBHOOK_URL = 'https://discord.test/club';
     const svc = new DiscordNotifierService();
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404, statusText: 'Not Found' });
-    await expect(svc.notifyClubCreationRequest(req)).resolves.toBeUndefined();
+    await expect(svc.notifyClubCreated(club)).resolves.toBeUndefined();
     fetchMock.mockRejectedValueOnce(new Error('ECONNRESET'));
     await expect(
-      svc.notifyClubCreationRequest({ ...req, id: 8 }),
+      svc.notifyClubCreated({ ...club, groupId: 8 }),
     ).resolves.toBeUndefined();
   });
 

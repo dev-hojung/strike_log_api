@@ -30,8 +30,9 @@ export enum CreationRejectReason {
 }
 
 /**
- * 클럽 생성 신청 엔티티.
- * 승인 전까지 `groups` 테이블에는 row가 존재하지 않는다.
+ * 클럽 생성 신청(기록) 엔티티.
+ * #206 이후 새 요청은 클럽 생성과 같은 트랜잭션에서 `approved` 상태로 저장된다(생성 이력·24시간 제한 카운트용).
+ * `pending`은 승인제 시절 남은 신청뿐이며, 승인 전까지 `groups` row가 없다.
  */
 @Entity('group_creation_requests')
 export class GroupCreationRequest {

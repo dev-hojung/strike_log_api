@@ -10,7 +10,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, Repository } from 'typeorm';
+import { EntityManager, In, MoreThanOrEqual, Repository } from 'typeorm';
 import { randomInt } from 'crypto';
 import { Group, SubscriptionStatus } from './entities/group.entity';
 import { GroupMember, GroupRole, GROUP_ROLE_RANK } from './entities/group-member.entity';
@@ -27,7 +27,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { BadgesService } from '../badges/badges.service';
 import { UsersService } from '../users/users.service';
-import { isPlatformAdmin, platformAdminIds } from '../common/admin';
+import { isPlatformAdmin } from '../common/admin';
 import { DiscordNotifierService } from '../common/discord-notifier.service';
 
 @Injectable()
@@ -119,10 +119,78 @@ export class GroupsService implements OnModuleInit {
     }
   }
 
-  // ---------- 클럽 생성 신청 플로우 ----------
+  // ---------- 클럽 생성 (#206: 승인제 → 즉시 생성) ----------
+
+  /** 24시간 안에 일반 유저가 자동 생성할 수 있는 최대 클럽 수 (#206 D8, 남용 방지) */
+  static readonly DAILY_CREATION_LIMIT = 2;
+  private static readonly DAILY_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+  private static readonly ONE_CLUB_CONFLICT =
+    '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.';
+
+  /** 클럽 무료 체험 기간 (계정당 1회, #207) */
+  static readonly CLUB_TRIAL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  /** #207 P2-E2: 계정 체험이 끝난 유저의 즉시 생성 차단 문구 */
+  static readonly TRIAL_EXPIRED_CREATE_MESSAGE =
+    '클럽 무료 체험(계정당 30일)이 이미 끝나 새 클럽을 만들 수 없어요. 계속 이용하려면 문의해주세요.';
+
+  /** #207 D2: 관리자 승인 경로에서 신청자 계정 체험이 끝난 경우 (club_trial_expired 코드 없음) */
+  static readonly TRIAL_EXPIRED_APPROVE_MESSAGE =
+    '신청자의 클럽 무료 체험이 이미 끝나 승인할 수 없습니다. 신청을 반려해주세요.';
+
+  /** 즉시 생성 차단 응답. ClubAccessGuard와 같은 형태라 앱이 체험 만료 다이얼로그를 띄운다. */
+  private static trialExpiredForCreate(): ForbiddenException {
+    return new ForbiddenException({
+      statusCode: 403,
+      message: GroupsService.TRIAL_EXPIRED_CREATE_MESSAGE,
+      code: 'club_trial_expired',
+    });
+  }
+
+  private static trialExpiredForApprove(): ConflictException {
+    return new ConflictException(GroupsService.TRIAL_EXPIRED_APPROVE_MESSAGE);
+  }
 
   /**
-   * 클럽 생성 신청. 관리자들에게 푸시 발송.
+   * #207: 새 클럽이 물려받을 계정 단위 체험 창을 정한다 (users row 잠금 트랜잭션 안에서 호출).
+   * - 계정 체험이 아직 없으면 지금 시작(now, now+30일)을 같은 트랜잭션에서 기록 → startedNow=true
+   * - 계정 체험이 끝났으면(expires <= now, hasActiveClubAccess의 `> now`와 같은 경계) 'expired'
+   * - 진행 중이면 계정 값을 그대로 쓴다 → 클럽을 지우고 다시 만들어도 만료일이 늘지 않는다
+   * usersService를 부르지 않는다 (다른 커넥션 → 잠금 대기, withMembershipLock 주석 참고).
+   */
+  private async resolveOwnerTrialWindow(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<{ startedAt: Date; expiresAt: Date; startedNow: boolean } | 'expired'> {
+    const user = await manager.findOne(User, { where: { id: userId } });
+    if (!user) throw new NotFoundException('유저를 찾을 수 없습니다.');
+
+    if (!user.club_trial_started_at || !user.club_trial_expires_at) {
+      const now = new Date();
+      user.club_trial_started_at = now;
+      user.club_trial_expires_at = new Date(now.getTime() + GroupsService.CLUB_TRIAL_MS);
+      await manager.save(User, user);
+      return {
+        startedAt: user.club_trial_started_at,
+        expiresAt: user.club_trial_expires_at,
+        startedNow: true,
+      };
+    }
+    if (user.club_trial_expires_at.getTime() <= Date.now()) return 'expired';
+    return {
+      startedAt: user.club_trial_started_at,
+      expiresAt: user.club_trial_expires_at,
+      startedNow: false,
+    };
+  }
+
+  /**
+   * 클럽 생성 (#206). 엔드포인트 `POST /groups/creation-requests`는 구버전 앱 호환을 위해 유지하고,
+   * 관리자 승인 없이 즉시 클럽을 만든다.
+   * - 클럽 생성·OWNER 등록·신청 row(APPROVED, approved_group_id) 저장을 한 트랜잭션에서 처리
+   * - 관리자 알림함(`CLUB_CREATION_REQUEST`)은 보내지 않고, Discord에는 생성 알림만(멘션 없음)
+   * - 응답은 저장된 신청 row (기존 필드 그대로, status=approved)
    */
   async createCreationRequest(params: {
     requester_id: string;
@@ -136,15 +204,12 @@ export class GroupsService implements OnModuleInit {
       throw new BadRequestException('클럽 이름이 필요합니다.');
     }
 
-    // 1인 1클럽 정책 (#169): 이미 소속 클럽이 있으면 신청 자체를 막는다.
-    // PENDING 중복 검사보다 먼저 두어 가장 근본적인 사유를 보여 준다.
+    // 1인 1클럽 정책 (#169): 가장 근본적인 사유를 먼저 보여 준다.
     if (await this.hasAnyMembership(params.requester_id)) {
-      throw new ConflictException(
-        '이미 가입된 클럽이 있어 새 클럽을 만들 수 없습니다. 먼저 탈퇴 후 시도해주세요.',
-      );
+      throw new ConflictException(GroupsService.ONE_CLUB_CONFLICT);
     }
 
-    // 동일 유저가 PENDING 상태로 이미 신청한 건이 있으면 차단
+    // 승인제 시절의 PENDING 신청이 남아 있으면 막는다 (#206 D9: 기존 데이터는 건드리지 않음)
     const existing = await this.creationRequestRepository.findOne({
       where: {
         requester_id: params.requester_id,
@@ -152,10 +217,22 @@ export class GroupsService implements OnModuleInit {
       },
     });
     if (existing) {
-      throw new ConflictException('이미 심사 중인 신청이 있습니다.');
+      throw new ConflictException(
+        '심사 중인 이전 신청이 있어요. 내 클럽 화면에서 신청을 취소한 뒤 다시 만들어주세요.',
+      );
     }
 
-    // 이미 승인된 클럽 이름 중복 차단
+    // #207: 계정 체험이 끝난 유저는 새 클럽을 만들 수 없다 (빠른 사전 검사, 최종 판정은 잠금 안).
+    // 막힌 시도는 신청 row를 만들지 않으므로 24시간 카운트·Discord 알림에도 들어가지 않는다.
+    if (!isPlatformAdmin(params.requester_id)) {
+      const requester = await this.usersService.findById(params.requester_id);
+      const expiresAt = requester?.club_trial_expires_at;
+      if (expiresAt && expiresAt.getTime() <= Date.now()) {
+        throw GroupsService.trialExpiredForCreate();
+      }
+    }
+
+    // 클럽 이름 중복 차단
     const existingGroup = await this.groupRepository.findOne({
       where: { name: trimmedName },
     });
@@ -174,7 +251,24 @@ export class GroupsService implements OnModuleInit {
       throw new ConflictException('동일한 이름으로 검토 중인 신청이 있습니다.');
     }
 
-    const request = this.creationRequestRepository.create({
+    // #206 D8: 24시간 생성 횟수 제한 (생성 → 탈퇴(클럽 삭제) → 재생성 반복·Discord 도배 방지)
+    if (!isPlatformAdmin(params.requester_id)) {
+      const since = new Date(Date.now() - GroupsService.DAILY_LIMIT_WINDOW_MS);
+      const recent = await this.creationRequestRepository.count({
+        where: {
+          requester_id: params.requester_id,
+          status: CreationRequestStatus.APPROVED,
+          created_at: MoreThanOrEqual(since),
+        },
+      });
+      if (recent >= GroupsService.DAILY_CREATION_LIMIT) {
+        throw new ConflictException(
+          `클럽은 하루 최대 ${GroupsService.DAILY_CREATION_LIMIT}번까지 만들 수 있어요. 내일 다시 시도해주세요.`,
+        );
+      }
+    }
+
+    const req = this.creationRequestRepository.create({
       requester_id: params.requester_id,
       name: trimmedName,
       description: params.description ?? null,
@@ -182,53 +276,115 @@ export class GroupsService implements OnModuleInit {
       cover_image_url: params.cover_image_url ?? null,
       status: CreationRequestStatus.PENDING,
     });
-    const saved = await this.creationRequestRepository.save(request);
 
-    // 관리자 알림은 신청 성공과 분리한다: 어떤 채널이 실패해도 신청은 201로 응답.
-    await this.notifyAdminsOfCreationRequest(saved, params.requester_id);
+    const {
+      request: saved,
+      group,
+      trialStartedNow,
+    } = await this.createGroupFromRequest(req, GroupsService.ONE_CLUB_CONFLICT, () =>
+      GroupsService.trialExpiredForCreate(),
+    );
+
+    await this.afterCreationRequestApproved(saved, group, trialStartedNow, {
+      title: '클럽 생성 완료',
+      body: `"${saved.name}" 클럽이 생성되었습니다.`,
+      actorId: null,
+    });
+
+    // Discord에는 생성 사실만 알린다 (조치 요청·멘션 없음). 실패해도 생성은 성공.
+    void this.discord
+      .notifyClubCreated({
+        groupId: group.id,
+        name: group.name,
+        description: group.description ?? null,
+        activityRegion: group.activity_region ?? null,
+        createdAt: group.created_at ?? saved.created_at ?? new Date(),
+      })
+      .catch((err: Error) =>
+        this.logger.warn(
+          `[ClubCreated #${group.id}] Discord 알림 실패 (클럽은 생성됨): ${err.message}`,
+        ),
+      );
+
     return saved;
   }
 
   /**
-   * 새 클럽 생성 신청을 관리자에게 알린다 (#123).
-   * 1) 알림함 + FCM: 관리자 앱이 로그인 상태일 때만 푸시 도달
-   * 2) Discord: 로그인 상태와 무관한 채널
-   * 실패는 warn 로그만 남기고 throw 하지 않는다 (Discord 에러 채널 재보고 금지).
+   * 신청 row로부터 클럽을 만든다 (즉시 생성·기존 PENDING 승인 공통).
+   * 신청자 잠금 트랜잭션 안에서 소속 재검사 → 계정 체험 확인·기록(#207) → 클럽 저장 → OWNER 등록
+   * → 신청 APPROVED 저장. 하나라도 실패하면 계정 체험 기록까지 모두 롤백된다.
+   * 계정 체험이 끝났으면 `expiredError()`를 던진다 (즉시 생성 403 / 관리자 승인 409).
    */
-  private async notifyAdminsOfCreationRequest(
-    saved: GroupCreationRequest,
-    requesterId: string,
-  ): Promise<void> {
-    const admins = platformAdminIds();
-    if (admins.length > 0) {
-      try {
-        await this.notificationsService.createBulk(admins, {
-          type: NotificationType.CLUB_CREATION_REQUEST,
-          title: '새 클럽 생성 신청',
-          body: `"${saved.name}" 생성 신청이 접수되었습니다.`,
-          targetId: String(saved.id),
-          actorId: requesterId,
-        });
-      } catch (err) {
-        this.logger.warn(
-          `[CreationRequest #${saved.id}] 관리자 알림 저장 실패 (신청은 접수됨): ${(err as Error).message}`,
-        );
+  private async createGroupFromRequest(
+    req: GroupCreationRequest,
+    conflictMessage: string,
+    expiredError: () => Error,
+  ): Promise<{ request: GroupCreationRequest; group: Group; trialStartedNow: boolean }> {
+    return this.withMembershipLock(req.requester_id, async (manager) => {
+      if (await this.hasAnyMembershipTx(manager, req.requester_id)) {
+        throw new ConflictException(conflictMessage);
       }
-    }
-
-    void this.discord
-      .notifyClubCreationRequest({
-        id: saved.id,
-        name: saved.name,
-        description: saved.description,
-        activityRegion: saved.activity_region,
-        createdAt: saved.created_at ?? new Date(),
-      })
-      .catch((err: Error) =>
-        this.logger.warn(
-          `[CreationRequest #${saved.id}] Discord 알림 실패 (신청은 접수됨): ${err.message}`,
-        ),
+      let trialWindow: { startedAt: Date; expiresAt: Date } | undefined;
+      let trialStartedNow = false;
+      if (!isPlatformAdmin(req.requester_id)) {
+        const resolved = await this.resolveOwnerTrialWindow(manager, req.requester_id);
+        if (resolved === 'expired') throw expiredError();
+        trialWindow = resolved;
+        trialStartedNow = resolved.startedNow;
+      }
+      const created = this.buildGroupEntity(
+        req.requester_id,
+        {
+          name: req.name,
+          description: req.description ?? undefined,
+          activity_region: req.activity_region,
+          cover_image_url: req.cover_image_url ?? undefined,
+        },
+        trialWindow,
       );
+      await manager.save(Group, created);
+      await this.insertMemberOrConflict(
+        manager,
+        this.groupMemberRepository.create({
+          group_id: created.id,
+          user_id: req.requester_id,
+          role: GroupRole.OWNER,
+        }),
+        conflictMessage,
+      );
+      req.status = CreationRequestStatus.APPROVED;
+      req.approved_group_id = created.id;
+      const savedReq = (await manager.save(GroupCreationRequest, req)) ?? req;
+      return { request: savedReq, group: created, trialStartedNow };
+    });
+  }
+
+  /**
+   * 커밋 뒤 후속 처리 (users row 잠금 해제 후): 배지·체험 알림·신청자 알림.
+   * 계정 체험 시작은 #207부터 잠금 트랜잭션 안(resolveOwnerTrialWindow)에서 기록한다.
+   * 신청자 알림 실패는 warn 로그만 남긴다 (클럽은 이미 생성됨).
+   */
+  private async afterCreationRequestApproved(
+    req: GroupCreationRequest,
+    group: Group,
+    trialStartedNow: boolean,
+    notice: { title: string; body: string; actorId: string | null },
+  ): Promise<void> {
+    this.afterGroupCreated(req.requester_id, group, { trialStartedNow });
+    try {
+      await this.notificationsService.create({
+        userId: req.requester_id,
+        type: NotificationType.CLUB_CREATION_APPROVED,
+        title: notice.title,
+        body: notice.body,
+        targetId: String(group.id),
+        actorId: notice.actorId,
+      });
+    } catch (err) {
+      this.logger.warn(
+        `[CreationRequest #${req.id}] 신청자 알림 저장 실패 (클럽은 생성됨): ${(err as Error).message}`,
+      );
+    }
   }
 
   /**
@@ -275,44 +431,17 @@ export class GroupsService implements OnModuleInit {
     // 1인 1클럽 정책 (#169): 신청 후 승인 전에 다른 클럽에 가입한 경우를 막는다.
     // 신청은 PENDING 그대로 두고, 관리자가 기존 반려 기능으로 정리한다.
     // 동시 승인 대비로 신청자 잠금 트랜잭션 안에서 검사 → 클럽·OWNER·신청 상태를 한 번에 커밋한다.
+    // (#206 이후 새 신청은 즉시 생성되므로, 이 API는 승인제 시절 남은 PENDING 정리용이다.)
     const F2_CONFLICT =
       '신청자가 이미 다른 클럽에 가입되어 있어 승인할 수 없습니다. 신청을 반려해주세요.';
-    const group = await this.withMembershipLock(req.requester_id, async (manager) => {
-      if (await this.hasAnyMembershipTx(manager, req.requester_id)) {
-        throw new ConflictException(F2_CONFLICT);
-      }
-      const created = this.buildGroupEntity(req.requester_id, {
-        name: req.name,
-        description: req.description ?? undefined,
-        activity_region: req.activity_region,
-        cover_image_url: req.cover_image_url ?? undefined,
-      });
-      await manager.save(Group, created);
-      await this.insertMemberOrConflict(
-        manager,
-        this.groupMemberRepository.create({
-          group_id: created.id,
-          user_id: req.requester_id,
-          role: GroupRole.OWNER,
-        }),
-        F2_CONFLICT,
-      );
-      req.status = CreationRequestStatus.APPROVED;
-      req.approved_group_id = created.id;
-      await manager.save(GroupCreationRequest, req);
-      return created;
-    });
+    // #207 D2: 신청자 계정 체험이 끝났으면 409(코드 없음), 신청은 PENDING 유지 → 관리자가 반려.
+    const { group, trialStartedNow } = await this.createGroupFromRequest(req, F2_CONFLICT, () =>
+      GroupsService.trialExpiredForApprove(),
+    );
 
-    // 커밋 뒤 후속 처리 (users row 잠금 해제 후): 계정 체험 시작(멱등)·배지·체험 알림
-    await this.usersService.ensureClubTrialStarted(req.requester_id);
-    this.afterGroupCreated(req.requester_id, group);
-
-    await this.notificationsService.create({
-      userId: req.requester_id,
-      type: NotificationType.CLUB_CREATION_APPROVED,
+    await this.afterCreationRequestApproved(req, group, trialStartedNow, {
       title: '클럽 생성 승인',
       body: `"${req.name}" 클럽이 승인되어 생성되었습니다.`,
-      targetId: String(group.id),
       actorId: admin_user_id,
     });
 
@@ -392,12 +521,14 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 새로운 클럽 생성 (생성자는 ADMIN 권한 부여).
-   * 플랫폼 관리자가 직접 만든 클럽은 곧바로 `active`, 그 외는 30일 체험판.
+   * 플랫폼 관리자 전용 직접 생성 (`POST /groups`, 컨트롤러에서 비관리자는 410).
+   * 관리자 클럽은 곧바로 `active`. 일반 유저는 `createCreationRequest`를 거친다
+   * (#207: 체험값은 계정 단위 club_trial_*를 따르므로 이 경로로 30일을 새로 만들지 않는다).
    */
   async createGroup(user_id: string, createData: Partial<Group>) {
-    // 계정 단위 클럽 체험 시작 (아직 시작하지 않은 경우에만 설정, 멱등)
-    await this.usersService.ensureClubTrialStarted(user_id);
+    if (!isPlatformAdmin(user_id)) {
+      throw new ForbiddenException('관리자 권한이 없습니다.');
+    }
 
     const group = this.buildGroupEntity(user_id, createData);
     await this.groupRepository.save(group);
@@ -414,9 +545,14 @@ export class GroupsService implements OnModuleInit {
   }
 
   /**
-   * 클럽 엔티티 구성 (저장 안 함). 플랫폼 관리자 생성분은 `active`, 그 외는 30일 체험판.
+   * 클럽 엔티티 구성 (저장 안 함). 플랫폼 관리자 생성분은 `active`.
+   * 일반 유저는 계정 체험 창(`trialWindow`, #207)을 그대로 물려받는다 — 여기서 30일을 새로 계산하지 않는다.
    */
-  private buildGroupEntity(user_id: string, createData: Partial<Group>): Group {
+  private buildGroupEntity(
+    user_id: string,
+    createData: Partial<Group>,
+    trialWindow?: { startedAt: Date; expiresAt: Date },
+  ): Group {
     const isCreatorPlatformAdmin = isPlatformAdmin(user_id);
 
     let subscriptionOverrides: Partial<Group>;
@@ -427,12 +563,13 @@ export class GroupsService implements OnModuleInit {
         trial_expires_at: null,
       };
     } else {
-      const now = new Date();
-      const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      if (!trialWindow) {
+        throw new Error('일반 유저 클럽은 계정 체험 창(trialWindow)이 필요합니다 (#207).');
+      }
       subscriptionOverrides = {
         subscription_status: SubscriptionStatus.TRIAL,
-        trial_started_at: now,
-        trial_expires_at: expires,
+        trial_started_at: trialWindow.startedAt,
+        trial_expires_at: trialWindow.expiresAt,
       };
     }
 
@@ -445,7 +582,11 @@ export class GroupsService implements OnModuleInit {
   /**
    * 클럽 생성 후속 처리 (실패해도 생성 흐름 차단 X): 배지 평가 + 비-어드민 체험 시작 알림.
    */
-  private afterGroupCreated(user_id: string, group: Group): void {
+  private afterGroupCreated(
+    user_id: string,
+    group: Group,
+    opts: { trialStartedNow: boolean } = { trialStartedNow: true },
+  ): void {
     const isCreatorPlatformAdmin = isPlatformAdmin(user_id);
 
     // 신규 멤버십 발생 → club_joined 배지 평가 (실패해도 클럽 생성 흐름 차단 X).
@@ -454,17 +595,39 @@ export class GroupsService implements OnModuleInit {
       .catch((err) => console.error('[Groups] 클럽 생성 후 배지 평가 실패:', err));
 
     // 비-어드민 클럽: 클럽장에게 무료 체험 시작 알림 (실패해도 생성 흐름 차단 X).
+    // #207 D5: 계정 체험이 이번 생성으로 처음 시작되면 기존 문구, 이미 진행 중이면 남은 일수 안내.
     if (!isCreatorPlatformAdmin) {
+      const notice = GroupsService.trialNotice(group, opts.trialStartedNow);
       void this.notificationsService
         .create({
           userId: user_id,
           type: NotificationType.CLUB_TRIAL_STARTED,
-          title: '클럽 무료 체험 시작 🎉',
-          body: `"${group.name}" 클럽 30일 무료 체험이 시작됐어요. 만료 전에 안내해 드릴게요.`,
+          title: notice.title,
+          body: notice.body,
           targetId: String(group.id),
         })
         .catch((err) => console.error('[Groups] 체험 시작 알림 실패:', err));
     }
+  }
+
+  /** #207 D5: 체험 알림 문구. 이어서 이용 중이면 N = 남은 시간을 일 단위로 올림. */
+  static trialNotice(
+    group: Pick<Group, 'name' | 'trial_expires_at'>,
+    trialStartedNow: boolean,
+    now: number = Date.now(),
+  ): { title: string; body: string } {
+    if (trialStartedNow || !group.trial_expires_at) {
+      return {
+        title: '클럽 무료 체험 시작 🎉',
+        body: `"${group.name}" 클럽 30일 무료 체험이 시작됐어요. 만료 전에 안내해 드릴게요.`,
+      };
+    }
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const days = Math.max(1, Math.ceil((group.trial_expires_at.getTime() - now) / DAY_MS));
+    return {
+      title: '클럽 무료 체험 이어서 이용 중',
+      body: `"${group.name}" 클럽이 만들어졌어요. 무료 체험이 ${days}일 남았어요.`,
+    };
   }
 
   /**

@@ -4,10 +4,10 @@
 
 **클럽(그룹) 도메인**을 담당하는 모듈. 사용자들이 볼링 클럽을 생성, 가입, 관리하고 클럽별 랭킹을 조회할 수 있게 지원합니다.
 
-- 클럽 생성 신청 → 관리자 승인 플로우
+- 클럽 생성 → **즉시 생성** (#206: 관리자 승인제 폐지, Discord에 생성 알림만). 승인제 시절 남은 PENDING 신청은 기존 관리자 승인·반려로 정리
 - 클럽 가입 신청 → 운영진 이상 승인 플로우
 - **초대 코드** → 코드 보유자는 승인 없이 즉시 가입 (1인 1클럽 정책 유지)
-- **1인 1클럽 정책**: 초대 코드 가입·가입 신청뿐 아니라 **클럽 생성 신청·생성 승인·가입 승인**에서도 이미 소속 클럽이 있으면 409 (#169). 승인 단계에서 막힌 신청은 PENDING으로 남고, 관리자/운영진이 기존 반려·거절로 정리한다. 플랫폼 관리자의 직접 생성(`POST /groups`)은 예외. **동시성**: 생성 승인·가입 승인·초대 코드 가입은 트랜잭션 안에서 신청자 `users` row를 `FOR UPDATE`로 잠근 뒤 소속을 검사·추가하므로, 같은 사용자에 대한 요청이 동시에 와도 1건만 성공한다. 멤버 저장의 `ER_DUP_ENTRY`도 같은 409로 변환한다. **반려·거절·취소(#173 QA)**는 `status=pending` 조건부 UPDATE라, 승인이 먼저 커밋되면 승인 결과를 덮어쓰지 않는다(늦은 쪽: 가입 거절 404 / 생성 반려·취소 400, 알림 없음).
+- **1인 1클럽 정책**: 초대 코드 가입·가입 신청뿐 아니라 **클럽 생성·(기존 PENDING) 생성 승인·가입 승인**에서도 이미 소속 클럽이 있으면 409 (#169). 승인 단계에서 막힌 신청은 PENDING으로 남고, 관리자/운영진이 기존 반려·거절로 정리한다. 플랫폼 관리자의 직접 생성(`POST /groups`)은 예외. **동시성**: 클럽 생성·생성 승인·가입 승인·초대 코드 가입은 트랜잭션 안에서 신청자 `users` row를 `FOR UPDATE`로 잠근 뒤 소속을 검사·추가하므로, 같은 사용자에 대한 요청이 동시에 와도 1건만 성공한다. 멤버 저장의 `ER_DUP_ENTRY`도 같은 409로 변환한다. **반려·거절·취소(#173 QA)**는 `status=pending` 조건부 UPDATE라, 승인이 먼저 커밋되면 승인 결과를 덮어쓰지 않는다(늦은 쪽: 가입 거절 404 / 생성 반려·취소 400, 알림 없음).
 - 클럽 리더보드 (평균 점수 기반 순위)
 - 체험판 자동 관리 및 만료 알림 스케줄러
 - **정기전/모임** 생성·참가자·레인배치·결과집계
@@ -99,14 +99,14 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 | `GET` | `/groups/:id` | 클럽 상세 정보 조회 |
 | `GET` | `/groups/:id/leaderboard` | 클럽 리더보드 (평균 점수 순) |
 
-### 클럽 생성 신청
+### 클럽 생성 (#206 즉시 생성)
 
 | HTTP | 경로 | 설명 |
 |------|------|------|
-| `POST` | `/groups/creation-requests` | 클럽 생성 신청 (일반 사용자) |
+| `POST` | `/groups/creation-requests` | 클럽 즉시 생성 (일반 사용자). 응답: 신청 row `status=approved`, `approved_group_id`. 409: 1인 1클럽·기존 PENDING·이름 중복·24시간 2회 초과(플랫폼 관리자 제외) |
 | `GET` | `/groups/creation-requests/me` | 내 클럽 생성 신청 목록 |
 | `GET` | `/groups/creation-requests` | 클럽 생성 신청 목록 조회 (관리자 전용) |
-| `POST` | `/groups/creation-requests/:id/approve` | 클럽 생성 신청 승인 (관리자) |
+| `POST` | `/groups/creation-requests/:id/approve` | 기존 PENDING 신청 승인 (관리자) |
 | `POST` | `/groups/creation-requests/:id/reject` | 클럽 생성 신청 반려 (관리자) |
 | `POST` | `/groups/creation-requests/:id/cancel` | 클럽 생성 신청 취소 (신청자) |
 
@@ -193,21 +193,27 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 
 체험판 만료 알림 스케줄러. 알림 수신자: OWNER.
 
-### 클럽 생성 신청 관리자 알림 (#123)
+### 클럽 생성 알림 (#123 → #206)
 
-관리자 앱 로그인이 풀리면(JWT 7일 만료) FCM 토큰이 익명으로 재바인딩되어 푸시가 가지 않는다. 그래서 로그인과 무관한 Discord 채널을 함께 쓴다.
-- **신청 접수 시** (`GroupsService.createCreationRequest`): 알림함+FCM(`CLUB_CREATION_REQUEST`)과 Discord embed를 보낸다. 두 채널 모두 실패해도 신청은 201로 성공(warn 로그만).
-- Discord 메시지에는 신청 #id·클럽 이름·지역·소개(200자)·신청 시각만 넣는다. 신청자 이메일·UUID·닉네임은 넣지 않는다. 사용자 입력은 멘션 무력화·마크다운 이스케이프, `allowed_mentions`는 설정된 멘션 ID로만 제한.
-- 환경변수: `DISCORD_CLUB_REQUEST_WEBHOOK_URL`(없으면 `DISCORD_INQUIRY_WEBHOOK_URL`로 대체), `DISCORD_CLUB_REQUEST_MENTION`(예 `<@사용자ID>`, 없으면 대체 채널 멘션).
+- **#206부터** `createCreationRequest`는 즉시 클럽을 만든다: 신청자 `users` 잠금 트랜잭션 안에서 소속 재검사 → 계정 체험 확인·기록(#207) → 클럽 저장 → OWNER 등록 → 신청 row `approved`(+`approved_group_id`) 저장. 하나라도 실패하면 전부 롤백.
+- **#207 클럽 체험은 계정당 1회 30일**: 새 클럽의 `trial_started_at`/`trial_expires_at`은 신청자 `users.club_trial_started_at`/`club_trial_expires_at`을 그대로 물려받는다. 계정 값이 비어 있으면 생성 시점에 now/+30일을 같은 트랜잭션에서 기록한다. 그래서 클럽을 지우고(혼자 탈퇴) 다시 만들어도 만료일이 늘지 않는다. `buildGroupEntity`는 일반 유저 클럽에 30일을 새로 계산하지 않는다.
+  - 계정 체험이 끝난 유저(`club_trial_expires_at <= now`): 즉시 생성은 **403** `{ code: 'club_trial_expired' }`("클럽 무료 체험(계정당 30일)이 이미 끝나 새 클럽을 만들 수 없어요…", 앱 전역 체험 만료 다이얼로그로 연결). 신청 row·24시간 카운트·Discord 알림 없음. 기존 PENDING 승인(`approveCreationRequest`)은 **409**(코드 없음, "신청자의 클럽 무료 체험이 이미 끝나 승인할 수 없습니다…"), 신청은 PENDING 유지.
+  - 플랫폼 관리자는 면제(`active`, 체험값 null, 계정 체험 검사 없음). 관리자 전용 `createGroup`은 비관리자 호출 시 403.
+  - 기존 클럽 데이터는 소급하지 않는다. 가입 경로(초대 코드·가입 승인)의 `ensureClubTrialStarted`, `hasActiveClubAccess`, 리마인더는 그대로.
+- 커밋 뒤: 배지·체험 알림(계정 체험이 이번에 시작되면 "클럽 무료 체험 시작 🎉", 이미 진행 중이면 "클럽 무료 체험 이어서 이용 중 / {N}일 남았어요", N은 올림), 신청자에게 `CLUB_CREATION_APPROVED`("클럽 생성 완료"). 관리자 알림함(`CLUB_CREATION_REQUEST`)은 **보내지 않는다**.
+- Discord: `DiscordNotifierService.notifyClubCreated` — "🎳 새 클럽 생성됨 #클럽ID", "자동 생성 · 별도 조치 필요 없음". 필드는 클럽 이름·지역·소개(200자)·생성 시각만. **멘션 없음**(`allowed_mentions.parse=[]`), 생성자 이메일·UUID·닉네임 없음, 사용자 입력은 멘션 무력화·마크다운 이스케이프. 같은 클럽 ID는 프로세스당 1회. 실패해도 생성은 201(warn 로그만).
+- 남용 방지: 1인 1클럽, 클럽 이름·PENDING 신청 이름 중복 차단, **일반 유저 24시간 안 자동 생성 최대 2회**(`approved` 신청 row 기준, 플랫폼 관리자 제외).
+- 플랫폼 관리자가 `POST /groups`로 직접 만든 클럽은 Discord 알림을 보내지 않는다.
+- 환경변수: `DISCORD_CLUB_REQUEST_WEBHOOK_URL`(없으면 `DISCORD_INQUIRY_WEBHOOK_URL`로 대체), `DISCORD_CLUB_REQUEST_MENTION`(생성 알림에는 쓰지 않고 아래 재알림에만 사용).
 
 ### CreationRequestReminderService (`creation-request-reminder.service.ts`)
 
-미처리 클럽 생성 신청 재알림. **매시 정각** 실행.
+미처리 클럽 생성 신청 재알림. **매시 정각** 실행. #206 이후 새 생성은 PENDING이 생기지 않으므로 승인제 시절 남은 PENDING에만 동작한다(남은 건을 모두 정리하면 제거 검토).
 - 대상: `pending` AND `created_at ≤ now-24h` AND (`admin_reminded_at` IS NULL OR `≤ now-24h`).
 - **먼저 선점, 그다음 발송.** 후보마다 조건부 UPDATE(`status=pending AND admin_reminded_at 조건 그대로`)로 `admin_reminded_at = now`를 선점하고, `affected=1`인 건만 보낸다. 인스턴스가 여럿이거나 배포 중 두 프로세스가 겹쳐도 InnoDB 행 잠금으로 한 쪽만 선점에 성공해 중복 발송이 없다. 조회 직후 승인·반려된 건도 선점에서 걸러진다.
 - 선점한 건으로 Discord 요약 1건(최대 10건 + "외 N건") + 관리자 알림 1건. 같은 건은 하루 최대 1회.
 - Discord(실패·비활성)와 알림함 저장이 **둘 다** 실패하면 선점을 원래 값으로 되돌려 다음 정시에 재시도한다. 한쪽이라도 성공하면 선점을 유지한다(Discord 장애 동안 알림함이 매시간 쌓이는 것 방지).
-- 한계: 선점과 발송 사이에 프로세스가 죽으면 그 건의 재알림은 다음 24시간 주기로 밀린다(접수 시점 알림은 이미 나갔고 관리자 목록에는 남음). 즉 재알림은 "최대 1회(at-most-once) + 전송 실패 시 재시도" 정책이다.
+- 한계: 선점과 발송 사이에 프로세스가 죽으면 그 건의 재알림은 다음 24시간 주기로 밀린다(관리자 목록에는 남음). 즉 재알림은 "최대 1회(at-most-once) + 전송 실패 시 재시도" 정책이다.
 - 신청 상태는 바꾸지 않는다(자동 승인·반려 없음). 실패 시 에러 채널(`notifyError`, source=cron) 보고.
 
 ### ClubEventReminderService (`club-event-reminder.service.ts`)

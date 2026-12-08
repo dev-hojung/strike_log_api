@@ -24,8 +24,9 @@ interface DiscordEmbed {
   timestamp: string;
 }
 
-export interface ClubCreationRequestNotice {
-  id: number;
+/** 자동 생성된 클럽 알림 내용 (#206). 생성자 개인정보는 넣지 않는다. */
+export interface ClubCreatedNotice {
+  groupId: number;
   name: string;
   description?: string | null;
   activityRegion?: string | null;
@@ -93,8 +94,9 @@ export function formatElapsedKo(from: Date, now: Date = new Date()): string {
  * 세 종류의 채널을 분리해서 운용한다:
  * - 에러: DISCORD_ERROR_WEBHOOK_URL (+ 선택 DISCORD_ALERT_MENTION)
  * - 문의: DISCORD_INQUIRY_WEBHOOK_URL (+ 선택 DISCORD_INQUIRY_MENTION)
- * - 클럽 생성 신청: DISCORD_CLUB_REQUEST_WEBHOOK_URL (+ 선택 DISCORD_CLUB_REQUEST_MENTION)
+ * - 클럽: DISCORD_CLUB_REQUEST_WEBHOOK_URL (+ 선택 DISCORD_CLUB_REQUEST_MENTION)
  *   미설정 시 문의 채널(URL·멘션)로 대체 발송. 둘 다 없으면 비활성화.
+ *   새 클럽 생성 알림(#206, 멘션 없음)과 승인제 시절 남은 PENDING 신청 재알림(멘션)에 쓴다.
  *
  * URL 미설정 시 해당 채널만 disabled. 다른 채널엔 영향 없음.
  */
@@ -105,8 +107,8 @@ export class DiscordNotifierService implements OnModuleInit {
   private readonly inquiryChannel: ChannelConfig;
   private readonly clubRequestChannel: ChannelConfig;
   private readonly lastSent = new Map<string, number>();
-  /** 이미 Discord로 보낸 클럽 생성 신청 ID (같은 신청 중복 발송 방지) */
-  private readonly sentClubRequestIds = new Set<number>();
+  /** 이미 Discord로 보낸 생성 클럽 ID (같은 클럽 중복 발송 방지, #206) */
+  private readonly sentClubCreatedIds = new Set<number>();
 
   private static readonly CLUB_DESC_MAX_LEN = 200;
   private static readonly CLUB_NAME_MAX_LEN = 100;
@@ -170,46 +172,47 @@ export class DiscordNotifierService implements OnModuleInit {
   }
 
   /**
-   * 새 클럽 생성 신청을 Discord로 알린다 (관리자 로그인 상태와 무관한 채널).
-   * - 같은 신청 ID는 프로세스 내 1회만 발송
-   * - 신청자 이메일·UUID·닉네임은 넣지 않는다 (개인정보 최소화)
+   * 새 클럽이 자동 생성됐음을 Discord로 알린다 (#206, 알림 전용).
+   * - 처리 경로·승인 안내·멘션 없음 (`allowed_mentions.parse=[]`)
+   * - 같은 클럽 ID는 프로세스 내 1회만 발송
+   * - 생성자 이메일·UUID·닉네임은 넣지 않는다 (개인정보 최소화)
    * - 실패해도 throw 하지 않는다
    */
-  async notifyClubCreationRequest(req: ClubCreationRequestNotice): Promise<void> {
+  async notifyClubCreated(club: ClubCreatedNotice): Promise<void> {
     if (!this.clubRequestChannel.url) return;
-    if (this.sentClubRequestIds.has(req.id)) return;
-    if (this.sentClubRequestIds.size >= 1000) this.sentClubRequestIds.clear();
-    this.sentClubRequestIds.add(req.id);
+    if (this.sentClubCreatedIds.has(club.groupId)) return;
+    if (this.sentClubCreatedIds.size >= 1000) this.sentClubCreatedIds.clear();
+    this.sentClubCreatedIds.add(club.groupId);
 
     const embed: DiscordEmbed = {
-      title: `🏳️ 새 클럽 생성 신청 #${req.id}`,
-      description: `처리: ${DiscordNotifierService.ADMIN_PATH}`,
-      color: DiscordNotifierService.COLOR_BLUE,
+      title: `🎳 새 클럽 생성됨 #${club.groupId}`,
+      description: '자동 생성 · 별도 조치 필요 없음',
+      color: DiscordNotifierService.COLOR_GREEN,
       fields: [
         {
           name: '클럽 이름',
-          value: sanitizeDiscordText(req.name, DiscordNotifierService.CLUB_NAME_MAX_LEN),
+          value: sanitizeDiscordText(club.name, DiscordNotifierService.CLUB_NAME_MAX_LEN),
           inline: true,
         },
         {
           name: '활동 지역',
-          value: sanitizeDiscordText(req.activityRegion, 100),
+          value: sanitizeDiscordText(club.activityRegion, 100),
           inline: true,
         },
         {
           name: '소개',
           value: sanitizeDiscordText(
-            req.description,
+            club.description,
             DiscordNotifierService.CLUB_DESC_MAX_LEN,
           ),
           inline: false,
         },
-        { name: '신청 시각', value: req.createdAt.toISOString(), inline: false },
+        { name: '생성 시각', value: club.createdAt.toISOString(), inline: false },
       ],
       timestamp: new Date().toISOString(),
     };
     await this.sendEmbed(this.clubRequestChannel, embed, {
-      withMention: true,
+      withMention: false,
       restrictMentions: true,
     });
   }

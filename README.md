@@ -80,7 +80,7 @@ DISCORD_INQUIRY_WEBHOOK_URL=... # (선택) 인앱 문의 알림 채널
 DISCORD_CLUB_REQUEST_WEBHOOK_URL=...  # (선택) 클럽 생성 신청 알림 채널. 없으면 문의 채널로 대체
 DISCORD_CLUB_REQUEST_MENTION=<@사용자ID>  # (선택) 클럽 신청 알림 멘션
 APP_MIN_BUILD_ANDROID=0         # (선택) 최소 지원 Android 빌드 번호(versionCode). 0/없음 = 강제 업데이트 안 함 (#174)
-APP_MIN_BUILD_IOS=0             # (선택) iOS용. App Store ID 확정 전까지 0 유지
+APP_MIN_BUILD_IOS=0             # (선택) 최소 지원 iOS 빌드 번호(CFBundleVersion = pubspec +N). iOS 출시됨(App Store id6782319771). 올리기 전 아래 "iOS 올리기 조건" 확인
 ```
 
 ## 마이그레이션
@@ -128,6 +128,14 @@ NestJS 런타임에서는 `app.module.ts`의 `migrationsRun: true`로 부팅 시
    - ⚠️ **현재 Play에 출시된 최신 빌드 번호보다 큰 값을 넣으면 모든 사용자가 막힌다.** 넣기 전 Play Console의 최신 버전 코드를 반드시 확인.
 3. 재배포 후 `curl https://<운영 도메인>/app-config/version` 으로 값 확인.
 4. (#171) 그 다음에 `SIGNUP_OTP_MODE=strict` 로 전환한다.
+
+#### iOS 올리기 조건 (`APP_MIN_BUILD_IOS`, #205)
+iOS는 App Store에 출시되어 있다(`com.strikelog.bowling`, id6782319771). 업데이트 버튼이 여는 링크는 앱 빌드에 들어간 상수(`strike_log_app` `StoreUrls.appStore`)이고 서버에서 받지 않는다.
+1. `StoreUrls.appStore`가 채워진 iOS 빌드(이하 X, 빌드 번호 확인 필요)가 **App Store에 출시**되어야 한다. 저장소 값만 채워진 상태로는 부족하다.
+2. App Store Connect에서 대부분 사용자가 X 이상으로 업데이트했는지 확인한 뒤 올린다.
+   - ⚠️ 이 기능이 있지만 링크가 비어 있는 iOS 빌드(41 이상 X 미만)가 있다면, 차단될 때 앱 안에서 빠져나갈 수 없다(버튼을 눌러도 스낵바만 뜸). App Store 앱에서 직접 업데이트하는 방법뿐이다(추정).
+   - ⚠️ **App Store에 출시된 최신 iOS 빌드 번호보다 큰 값을 넣으면 모든 iOS 사용자가 막힌다.** 넣기 전 App Store Connect의 최신 빌드 번호를 반드시 확인.
+3. 반영은 Android와 같다: Railway `APP_MIN_BUILD_IOS` 변경 → 재배포 → `curl` 로 `"ios":{"minBuild":...}` 확인. 되돌릴 때도 아래 절차에서 변수 이름만 `APP_MIN_BUILD_IOS` 로 바꿔 따른다.
 
 ### 되돌리기 절차 (값을 잘못 넣어 사용자가 막혔을 때)
 1. Railway `APP_MIN_BUILD_ANDROID` 를 `0` 으로 바꾸거나 변수를 삭제하고 재배포한다.

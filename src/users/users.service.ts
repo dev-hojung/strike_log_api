@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { JwtService } from '@nestjs/jwt';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { randomUUID } from 'crypto';
 import { User } from './entities/user.entity';
@@ -25,6 +25,16 @@ import { EmailAuth } from '../email/entities/email-auth.entity';
 import { normalizeEmail } from '../common/normalize-email';
 import { maskEmail } from '../inquiries/inquiries.service';
 import { normalizeSignupCode, resolveSignupOtpMode } from './signup-otp-mode';
+import { isPlatformAdmin } from '../common/admin';
+import { DeletedAccountTrial } from './entities/deleted-account-trial.entity';
+import {
+  DELETED_ACCOUNT_TRIAL_RETENTION_MS,
+  hashEmailForTrial,
+  resolveDeletedAccountHashKey,
+} from './deleted-account-hash';
+
+/** 계정당 1회 클럽 무료 체험 기간 (30일). ensureClubTrialStarted·탈퇴 기록(#209)이 같이 쓴다. */
+export const CLUB_TRIAL_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** 가입 409 응답의 `code`. 앱이 이 값으로 "이미 가입된 이메일" 안내를 띄운다. (#170) */
 export const EMAIL_ALREADY_REGISTERED = 'EMAIL_ALREADY_REGISTERED';
@@ -129,17 +139,26 @@ export class UsersService {
       nickname: nickname || email.split('@')[0], // 닉네임 미입력 시 이메일 아이디 사용
     });
 
+    // #209: 탈퇴 계정 체험 기록 대조용 해시. 키가 없으면 대조하지 않는다.
+    const trialKey = resolveDeletedAccountHashKey();
+    const emailHash = trialKey ? hashEmailForTrial(email, trialKey) : null;
+    let trialRestored = false;
+
     // 'taken'은 throw하지 않고 반환해 커밋한다 → 409여도 OTP는 소비된 상태로 남는다(PRD D3).
     // users 저장의 중복 키(동시 가입)는 throw → 롤백되어 OTP가 되살아난다.
     let outcome: 'not_verified' | 'taken' | User;
     try {
       outcome = await this.dataSource.transaction(async (manager) => {
+        trialRestored = false;
         const consumed = await this.emailService.consumeVerifiedOtp(email, otpCode, {
           manager,
         });
         if (!consumed) return 'not_verified' as const;
         const existing = await manager.findOne(User, { where: { email } });
         if (existing) return 'taken' as const;
+        if (emailHash) {
+          trialRestored = await this.applyDeletedAccountTrial(manager, emailHash, user);
+        }
         return manager.save(User, user);
       });
     } catch (e: any) {
@@ -156,6 +175,11 @@ export class UsersService {
       throw this.emailTaken(email, 'precheck');
     }
     const saved = outcome;
+    // 트랜잭션 콜백 안에서 대입돼 TS 흐름 분석이 false로 좁히므로 명시적으로 타입을 되돌린다.
+    if (trialRestored as boolean) {
+      // 이메일·해시·체험 값은 남기지 않는다 (#209)
+      this.logger.log('signup trial_restored=true');
+    }
 
     try {
       const result = await this.issueToken(saved, opts);
@@ -171,8 +195,32 @@ export class UsersService {
           `signup rollback failed user=${saved.id}: ${(err as Error)?.message}`,
         );
       });
+      // #209: 탈퇴 계정 체험 기록은 가입 때 지우지 않으므로 여기서 되살릴 것이 없다.
       throw e;
     }
+  }
+
+  /**
+   * #209 재가입 대조(F4). 같은 해시의 탈퇴 기록이 보관 기간 안이면 새 계정에 체험 시작·만료 시각을 그대로 복사한다.
+   * 기록 행은 지우지 않는다(가입 직후 토큰 발급 실패로 계정이 롤백돼도 기록이 남게). 행 잠금도 걸지 않는다
+   * (#208 QA: 없는 키에 FOR UPDATE를 걸면 gap lock 교착 가능). 복원했으면 true.
+   */
+  private async applyDeletedAccountTrial(
+    manager: EntityManager,
+    emailHash: string,
+    user: User,
+    now: Date = new Date(),
+  ): Promise<boolean> {
+    const row = await manager.findOne(DeletedAccountTrial, {
+      where: { email_hash: emailHash },
+    });
+    if (!row) return false;
+    const deletedAt = new Date(row.deleted_at).getTime();
+    // 보관 기간이 지났지만 아직 파기 작업이 돌기 전인 행은 없는 것으로 본다.
+    if (deletedAt < now.getTime() - DELETED_ACCOUNT_TRIAL_RETENTION_MS) return false;
+    user.club_trial_started_at = new Date(row.trial_started_at);
+    user.club_trial_expires_at = new Date(row.trial_expires_at);
+    return true;
   }
 
   /** 가입 400 EMAIL_NOT_VERIFIED. 원인과 관계없이 같은 응답을 준다. 로그에는 이메일을 남기지 않는다. (#171) */
@@ -258,7 +306,7 @@ export class UsersService {
     const user = await this.userRepository.findOne({ where: { id: userId } });
     if (!user || user.club_trial_started_at) return;
     const now = new Date();
-    const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const expires = new Date(now.getTime() + CLUB_TRIAL_DURATION_MS);
     user.club_trial_started_at = now;
     user.club_trial_expires_at = expires;
     await this.userRepository.save(user);
@@ -409,16 +457,53 @@ export class UsersService {
    * 모든 삭제는 단일 트랜잭션으로 처리해 일부만 지워지는 상태를 방지한다.
    * 그룹(클럽) 자체는 삭제하지 않는다. 사용자가 만든 클럽이라도 다른 멤버가 남아 있다면 보존.
    *
+   * #209 보관 예외: 클럽 체험을 시작한 일반 계정은 재가입 체험 중복 방지를 위해
+   * 이메일 HMAC 해시·체험 시작/만료 시각·탈퇴 시각만 `deleted_account_trials`에 12개월 보관한다
+   * (같은 트랜잭션, 실패 시 전체 롤백).
+   * 키(DELETED_ACCOUNT_HASH_KEY)가 없으면 보관하지 않고 탈퇴만 진행한다.
+   *
    * @throws NotFoundException 대상 사용자가 존재하지 않을 때
    */
   async deleteMe(userId: string): Promise<void> {
+    const trialKey = resolveDeletedAccountHashKey();
     await this.dataSource.transaction(async (manager) => {
       const user = await manager.findOne(User, {
         where: { id: userId },
-        select: { id: true, email: true },
+        select: {
+          id: true,
+          email: true,
+          club_trial_started_at: true,
+          club_trial_expires_at: true,
+        },
       });
       if (!user) {
         throw new NotFoundException('사용자를 찾을 수 없습니다.');
+      }
+
+      // #209 F3: users 삭제보다 먼저 저장한다. 실패하면 탈퇴 전체가 롤백된다.
+      // email_hash 기준 upsert(INSERT … ON DUPLICATE KEY UPDATE) — 이미 있으면 새 값으로 덮고 deleted_at을 갱신.
+      // 재가입 때 값을 그대로 이어받으므로 덮어써도 체험이 길어지지 않는다.
+      if (
+        trialKey &&
+        user.email &&
+        user.club_trial_started_at &&
+        !isPlatformAdmin(user.id)
+      ) {
+        const startedAt = new Date(user.club_trial_started_at);
+        const expires = user.club_trial_expires_at
+          ? new Date(user.club_trial_expires_at)
+          : new Date(startedAt.getTime() + CLUB_TRIAL_DURATION_MS);
+        await manager.upsert(
+          DeletedAccountTrial,
+          {
+            email_hash: hashEmailForTrial(user.email, trialKey),
+            trial_started_at: startedAt,
+            trial_expires_at: expires,
+            deleted_at: new Date(),
+          },
+          ['email_hash'],
+        );
+        this.logger.log('deleted_account_trial stored');
       }
 
       // email_auth는 user_id가 아니라 이메일로 저장되므로 이메일 기준으로 삭제한다.

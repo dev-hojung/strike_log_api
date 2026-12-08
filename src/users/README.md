@@ -35,7 +35,7 @@
 | `GET` | `/users/:id` | 유저 프로필 조회. 본인 또는 관리자만 접근 가능 |
 | `POST` | `/users/:id/change-password` | 비밀번호 변경. 현재 비밀번호 검증 후 새 비밀번호로 업데이트 |
 | `PATCH` | `/users/:id` | 프로필 수정 (닉네임, 프로필 이미지 URL, 전화번호). 본인만 수정 가능 |
-| `DELETE` | `/users/me` | 회원 탈퇴. FCM 토큰 직접 정리 + users 행 삭제(FK CASCADE로 게임/시리즈/멤버십 자동 정리) |
+| `DELETE` | `/users/me` | 회원 탈퇴. FCM 토큰 직접 정리 + users 행 삭제(FK CASCADE로 게임/시리즈/멤버십 자동 정리). 체험을 시작한 계정은 체험 기록을 12개월 보관(#209) |
 
 ## 가입 OTP 검증 (#171)
 
@@ -57,6 +57,20 @@
 5. 대표 결정 후 Railway 환경변수 `SIGNUP_OTP_MODE=strict` 설정 → 재시작(재배포 불필요). 문제 시 `compat`로 되돌리고 재시작.
 - compat 기간 남는 위험: code 없는 구버전 요청은 "인증 완료 ~ 가입" 사이에 공격자가 같은 이메일로 먼저 가입할 수 있다(짧은 창). strict 전환으로 사라진다.
 
+## 탈퇴 계정 클럽 체험 기록 (#209, #208 통합)
+
+탈퇴 후 같은 이메일로 다시 가입해 계정 클럽 체험 30일(#207)을 새로 받는 것을 막는다.
+
+- **테이블** `deleted_account_trials`: `email_hash`(CHAR(64) PK, HMAC-SHA256 hex), `trial_started_at`, `trial_expires_at`, `deleted_at`(인덱스). 이메일 원문·user id·닉네임은 없다.
+- **탈퇴**(`deleteMe`): 키가 있고, 체험을 시작했고, 플랫폼 관리자가 아니면 users 삭제 전에 같은 트랜잭션에서 upsert(`INSERT … ON DUPLICATE KEY UPDATE`). 실패하면 탈퇴 전체 롤백.
+- **가입**(`signup`): 해시가 일치하고 `deleted_at`이 보관 기간(365일) 안이면 체험 시작·만료 시각을 새 계정에 복사. 기록 행은 지우지 않는다(가입 롤백 대비). 잠금 없음.
+- **해시 입력 정규화**(`canonicalEmailForTrial`): 공백·소문자 → `+태그` 제거(모든 도메인) → gmail.com·googlemail.com은 점 제거·gmail.com으로 통일. users.email 저장값은 바꾸지 않는다.
+- **파기**: `DeletedAccountTrialCleanupService` 매일 04:40, `deleted_at < now − 365일` 삭제. 키가 없어도 돈다.
+- **키**: `DELETED_ACCOUNT_HASH_KEY`(32바이트 이상 무작위 권장, JWT_SECRET과 별도). 없으면 보관·대조를 건너뛰고 시작 시 경고 1회. **키를 바꾸면 기존 기록은 매칭되지 않는다(사실상 초기화).** 키는 별도로 백업한다.
+- **켜는 순서**: 마이그레이션 포함 배포(키 없음 = 꺼짐) → 개정 방침 게시 → 키 설정. 테이블 없이 키만 설정하면 체험을 쓴 계정의 탈퇴가 실패한다.
+- **한계**: 다른 이메일로 가입하는 우회는 막지 않는다.
+- 로그에는 `deleted_account_trial stored`, `signup trial_restored=true`, `purged=N`만 남긴다(이메일·해시 없음).
+
 ## 서비스 책임
 
 - **회원가입**: 입력 검증 → 비밀번호 해싱 → [트랜잭션: OTP 소비 → 중복 이메일 검증 → DB 저장] → JWT 발급
@@ -72,6 +86,7 @@
 서비스에서 사용하는 환경변수:
 
 - `JWT_SECRET`: JWT 토큰 서명 및 검증에 사용 (AuthModule을 통해 JwtService에 주입)
+- `DELETED_ACCOUNT_HASH_KEY`: 탈퇴 계정 클럽 체험 기록의 이메일 HMAC 키(#209). 없으면 기능이 꺼진다(아래 절).
 
 관리자 권한 검증:
 

@@ -95,11 +95,24 @@ npm run migration:generate src/migrations/<Name>
 NestJS 런타임에서는 `app.module.ts`의 `migrationsRun: true`로 부팅 시 자동 적용.
 
 ### 적용된 마이그레이션
-1. `1776754037207-InitBaseline` — 기본 스키마 (users, games, frames, groups, group_members, notifications, fcm_tokens, email_auths)
-2. `1779000000000-AddGameSeries` — `game_series` + `games.series_id/series_index`
-3. `1780000000000-AddNewBestScoreNotificationType` — enum 확장
-4. `1781000000000-CreateUserBadges` — `user_badges`
-5. `1782000000000-AddBadgeEarnedNotificationType` — enum 확장
+`src/migrations/`의 파일 전체가 적용 대상이다 (목록은 폴더를 참고). 2026-12-08 기준 30개이며 첫 파일은 `1776754037207-InitBaseline`, 마지막 파일은 `1807000000000-CreateAuthSessions`이다. 적용 기록은 DB의 `typeorm_migrations` 테이블에 남는다.
+
+- 부팅 실패 처리: DB 연결·마이그레이션 실패는 `NestFactory.create` 안에서 Nest가 exit 1로 종료한다. 그 밖의 부팅 실패(포트 충돌, 라이프사이클 훅, Swagger 등)는 `main.ts`의 catch에서 `process.exit(1)`로 종료한다. 두 경우 모두 Railway에서 크래시로 보인다.
+- 부팅에 성공하면 `[migrations] last=<마지막 마이그레이션 이름>` 1줄이 로그에 찍힌다. 조회에 실패하면 `[migrations] last=unknown` warn만 남기고 서버는 계속 동작한다.
+
+### 운영 적용 확인 (대표, 조회만)
+운영 로그(`logging=['error','warn']`)에는 마이그레이션 성공 메시지가 찍히지 않는다. 성공 줄이 없는 것은 정상이다.
+1. Railway › strike_log_api › Deployments에서 최신 배포가 Active(성공)인지, 커밋 SHA가 의도한 것인지 확인한다.
+2. 배포 로그에 `Migrations failed`, `Migration "` … `failed`, `QueryFailedError`, `ER_`, `Unable to connect to the database`, `Error starting server` 줄이 없는지 확인한다. `[migrations] last=…` 줄이 있으면 이름이 최신 파일과 같은지 본다.
+3. `GET /health`가 200인지 확인한다.
+4. 운영 DB 콘솔에서 아래 SQL을 실행한다 (SELECT만).
+   ```sql
+   SELECT COUNT(*) AS cnt, MAX(timestamp) AS last_ts FROM typeorm_migrations;
+   SELECT name FROM typeorm_migrations ORDER BY timestamp DESC LIMIT 3;
+   ```
+   - 기대값: `cnt` = `src/migrations/` 파일 수, `last_ts`·마지막 이름 = 가장 최신 파일 (2026-12-08 기준 30 / `1807000000000` / `CreateAuthSessions1807000000000`).
+   - `cnt`가 더 작으면 배포 커밋이 예상보다 오래됐거나 적용에 실패한 것이다. 1번 SHA와 2번 로그를 함께 확인한다.
+5. 결과(숫자 2개, 이름 3개)를 업무 댓글로 남긴다. 접속 URL이나 비밀번호는 붙이지 않는다.
 
 ## API 권한 메모
 
@@ -202,4 +215,4 @@ git push origin <sha>:refs/heads/production   # force(-f) 금지
 - [ ] 이전 서버 코드가 새 스키마에서도 동작한다 (확장만 하는 변경인가)
 - [ ] Railway MySQL 백업(스냅샷)이 최근 것으로 있다 (대표 확인, 백업 기능 범위는 추정)
 - [ ] 사용자가 적은 시간대에 반영한다
-- [ ] 반영 후 `/health` 200, Railway 로그에 마이그레이션 오류가 없다
+- [ ] 반영 후 `/health` 200, Railway 로그에 마이그레이션 오류가 없다 + `typeorm_migrations` 조회로 적용 확인 (위 "운영 적용 확인" 절)

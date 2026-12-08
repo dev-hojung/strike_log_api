@@ -18,6 +18,7 @@ import { NestFactory } from '@nestjs/core';
 import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { DataSource } from 'typeorm';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -70,7 +71,22 @@ async function bootstrap() {
   await app.listen(port);
   console.log(`[${nodeEnv}] Application is running on port ${port}`);
   console.log(`Swagger UI: /api`);
+
+  // 운영 logging=['error','warn']이라 마이그레이션 성공 로그가 없으므로 마지막 적용분 1줄을 남긴다.
+  // 조회 실패는 여기서 삼켜 서버를 계속 띄운다 (아래 bootstrap catch로 넘기지 않음).
+  try {
+    const rows = await app
+      .get(DataSource)
+      .query('SELECT name FROM typeorm_migrations ORDER BY timestamp DESC LIMIT 1');
+    console.log(`[migrations] last=${rows[0]?.name ?? 'none'}`);
+  } catch (err) {
+    console.warn('[migrations] last=unknown', (err as Error)?.message);
+  }
 }
+// DB 연결·마이그레이션 실패는 NestFactory.create 안(ExceptionsZone)에서 이미 exit 1로 끝난다.
+// 여기서는 create 이후 실패(listen 포트 충돌, 라이프사이클 훅, Swagger 등)를 잡는다.
+// DB 풀·cron 핸들이 열려 있어 exitCode만으로는 끝나지 않을 수 있으므로 exit(1)로 종료한다.
 bootstrap().catch((err) => {
   console.error('Error starting server', err);
+  process.exit(1);
 });

@@ -84,7 +84,11 @@ health() {
 
 ### 배포 체크리스트 (대표 작업)
 1. 운영 DB 백업
-2. 서버 배포 → `migrationsRun: true`로 `auth_sessions` 자동 생성 (로그 `CreateAuthSessions1807000000000` 확인)
+2. 서버 배포 → `migrationsRun: true`로 `auth_sessions` 자동 생성. 운영 로그(`logging=['error','warn']`)에는 마이그레이션 성공 메시지가 찍히지 않으므로 아래 SQL(조회만)로 확인한다. 마지막 이름이 `CreateAuthSessions1807000000000`이면 적용된 것이다. 부팅 로그 `[migrations] last=…` 1줄로도 1차 확인할 수 있다. 전체 절차는 루트 [README.md](../../README.md)의 "운영 적용 확인"을 따른다.
+   ```sql
+   SELECT COUNT(*) AS cnt, MAX(timestamp) AS last_ts FROM typeorm_migrations;
+   SELECT name FROM typeorm_migrations ORDER BY timestamp DESC LIMIT 3;
+   ```
 3. 옛 앱(1.0.4+39)으로 로그인·일반 API·소켓·FCM 스모크 확인(AC-C1)
 4. 며칠 관찰 후 새 앱 출시
 5. 롤백: 이전 서버로 되돌린 뒤 필요하면 `npm run migration:revert`(DROP TABLE). 새 앱 사용자는 1회 재로그인, 옛 앱 영향 없음.

@@ -21,19 +21,17 @@ import { InquiriesModule } from './inquiries/inquiries.module';
 import { AppConfigModule } from './app-config/app-config.module';
 import { DiscordNotifierModule } from './common/discord-notifier.module';
 import { AllExceptionsFilter } from './common/all-exceptions.filter';
+import { buildEnvFilePaths } from './common/runtime-env';
+import { buildTypeOrmOptions } from './database/typeorm-options';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      // NODE_ENV별로 우선순위 로드. Railway 같은 운영 환경은 .env 파일이 없어도
+      // NODE_ENV가 있을 때만 .env.<NODE_ENV>(.local)을 우선 로드하고, 이어서 .env.local, .env 순 (#246).
+      // NODE_ENV가 없으면 .env.development를 읽지 않는다. Railway 같은 운영 환경은 .env 파일이 없어도
       // 시스템 환경변수로 채워지므로 문제 없음. 로컬은 .env만 두면 됨.
-      envFilePath: [
-        `.env.${process.env.NODE_ENV ?? 'development'}.local`,
-        `.env.${process.env.NODE_ENV ?? 'development'}`,
-        '.env.local',
-        '.env',
-      ],
+      envFilePath: buildEnvFilePaths(),
       cache: false,
     }),
     ScheduleModule.forRoot(),
@@ -49,26 +47,8 @@ import { AllExceptionsFilter } from './common/all-exceptions.filter';
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: (configService: ConfigService) => {
-        const nodeEnv = configService.get<string>('NODE_ENV', 'development');
-        const isProd = nodeEnv === 'production';
-        return {
-          type: 'mysql',
-          host: configService.get<string>('MYSQLHOST', 'localhost'),
-          port: configService.get<number>('MYSQLPORT', 3306),
-          username: configService.get<string>('MYSQLUSER', 'root'),
-          password: configService.get<string>('MYSQLPASSWORD', ''),
-          database: configService.get<string>('MYSQLDATABASE', 'strike_log'),
-          entities: [__dirname + '/**/*.entity{.ts,.js}'],
-          migrations: [__dirname + '/migrations/*{.ts,.js}'],
-          migrationsTableName: 'typeorm_migrations',
-          // 운영에서는 절대 synchronize 금지. 로컬에서만 TYPEORM_SYNCHRONIZE=true 시 활성.
-          synchronize:
-            !isProd && configService.get<string>('TYPEORM_SYNCHRONIZE') === 'true',
-          migrationsRun: true,
-          logging: isProd ? ['error', 'warn'] : ['error', 'warn', 'schema'],
-        };
-      },
+      // synchronize·logging 판정은 isDevLike() 기준 (fail-closed, #246). 상세는 typeorm-options.ts.
+      useFactory: (configService: ConfigService) => buildTypeOrmOptions(configService, __dirname),
     }),
     DiscordNotifierModule,
     AuthModule,

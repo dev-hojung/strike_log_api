@@ -19,6 +19,11 @@ import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { DataSource } from 'typeorm';
+import {
+  isDevLike,
+  nodeEnvMisconfiguredWarning,
+  runtimeEnvLabel,
+} from './common/runtime-env';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -49,10 +54,9 @@ async function bootstrap() {
   });
 
   // Swagger(/api, /api-json, /api-yaml)는 development·test에서만 연다 (fail-closed 허용 목록).
-  // NODE_ENV가 없거나 production·그 밖의 값이면 등록하지 않아 404가 된다.
-  // 아래 nodeEnv의 기본값('development')을 쓰지 않고 원래 env 값으로 판단한다.
+  // NODE_ENV가 없거나 production·그 밖의 값이면 등록하지 않아 404가 된다. 판정은 공통 헬퍼(#246).
   const rawNodeEnv = process.env.NODE_ENV;
-  const swaggerEnabled = rawNodeEnv === 'development' || rawNodeEnv === 'test';
+  const swaggerEnabled = isDevLike(rawNodeEnv);
   if (swaggerEnabled) {
     const config = new DocumentBuilder()
       .setTitle('Strike Log API')
@@ -73,10 +77,13 @@ async function bootstrap() {
   }
 
   const port = process.env.PORT || 3001;
-  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  // 실제 동작 모드 표시. NODE_ENV가 없거나 오타값이면 'production (NODE_ENV unset|=값)'으로 표시하고
+  // 경고 1줄을 남긴다. 서버는 멈추지 않고 운영 모드로 뜬다 (#246, 기동 실패 대신 fail-closed).
+  const envWarning = nodeEnvMisconfiguredWarning(rawNodeEnv);
+  if (envWarning) console.warn(envWarning);
   // 호스트 인자를 명시하지 않아 Node가 IPv4+IPv6 듀얼스택으로 listen하도록 한다 (Railway 호환).
   await app.listen(port);
-  console.log(`[${nodeEnv}] Application is running on port ${port}`);
+  console.log(`[${runtimeEnvLabel(rawNodeEnv)}] Application is running on port ${port}`);
   console.log(
     swaggerEnabled ? 'Swagger UI: /api' : `Swagger: disabled (NODE_ENV=${rawNodeEnv ?? 'unset'})`,
   );

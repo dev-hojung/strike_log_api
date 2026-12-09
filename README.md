@@ -55,25 +55,43 @@ erDiagram
 
 ```bash
 npm install
-npm run start:dev          # 개발 모드 (watch + .env 로드)
-npm run build && npm run start:prod
+npm run start:dev          # 개발 모드 (NODE_ENV=development, watch + .env 로드)
+npm run build && npm run start:prod   # 운영 모드 (NODE_ENV=production)
 ```
+
+> ⚠️ `npm run start`(= `nest start`)는 `NODE_ENV`를 넣지 않는다. 그래서 로컬에서도 **운영 모드**로 동작한다(OTP 콘솔 출력·Swagger·synchronize 꺼짐). 개발은 `start:dev`를 쓴다.
+
+### `NODE_ENV`와 개발 모드 동작 (#246, fail-closed)
+
+`NODE_ENV`가 **정확히 `development` 또는 `test`일 때만** 개발 동작을 켠다. 값이 없거나, 빈 값이거나, `production`이거나, 그 밖의 값(`staging`, `Production`, 공백 포함 등)이면 **운영으로 취급**한다. 판정은 `src/common/runtime-env.ts`(`isDevLike()`) 하나로만 한다. 다른 파일에서 `process.env.NODE_ENV`를 직접 비교하지 않는다.
+
+| 동작 | development·test | 그 밖 (미설정 포함) |
+|---|---|---|
+| OTP 원문·이메일 콘솔 출력 (`[Email Auth OTP/…]`) | 출력 | 출력 안 함 |
+| 인증 로그(verify-otp·Resend 실패)의 이메일 | 원문 | `bo***@gmail.com` 형태로 마스킹 |
+| `TYPEORM_SYNCHRONIZE=true` 적용 / `schema` 로그 | 적용 | 항상 꺼짐 |
+| Swagger(`/api`) | 열림 | 404 |
+| `.env.<NODE_ENV>(.local)` 파일 로드 | 그 값의 파일 | 미설정이면 `.env.local`, `.env`만 |
+
+- `NODE_ENV`가 없거나 오타값이어도 서버는 멈추지 않는다. 운영 모드로 뜨면서 `[env] NODE_ENV=unset → production 모드로 동작` 경고 1줄을 남기고, 부팅 로그·Discord 부팅 알림에 `production (NODE_ENV unset)`으로 표시한다.
+- 운영(Railway)에는 `NODE_ENV=production`을 명시해 두는 것을 권장한다(경고 로그가 사라진다).
 
 ### 환경변수 (`.env`)
 
 ```
-DB_HOST=localhost
-DB_PORT=3306
-DB_USERNAME=root
-DB_PASSWORD=...
-DB_DATABASE=strike_log
+NODE_ENV=development            # development|test만 개발 동작. 없음·기타 값은 운영 취급. 운영은 production
+MYSQLHOST=localhost
+MYSQLPORT=3306
+MYSQLUSER=root
+MYSQLPASSWORD=...
+MYSQLDATABASE=strike_log
 JWT_SECRET=...                  # openssl rand -base64 48
 PORT=3001
 SENTRY_DSN=...                  # (선택)
 FIREBASE_PROJECT_ID=...
 FIREBASE_CLIENT_EMAIL=...
 FIREBASE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
-TYPEORM_SYNCHRONIZE=false       # 기본 false. 개발에서만 true
+TYPEORM_SYNCHRONIZE=false       # 기본 false. NODE_ENV=development|test일 때만 true가 적용됨
 ADMIN_USER_IDS=...              # 플랫폼 관리자 UUID 목록(쉼표 구분)
 DISCORD_ERROR_WEBHOOK_URL=...   # (선택) 서버 에러 알림 채널
 DISCORD_INQUIRY_WEBHOOK_URL=... # (선택) 인앱 문의 알림 채널

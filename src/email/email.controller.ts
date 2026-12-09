@@ -1,9 +1,14 @@
 import { Controller, Post, Body, BadRequestException, HttpCode, HttpStatus } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { ApiTags, ApiOperation, ApiBody } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBody, ApiResponse } from '@nestjs/swagger';
 import { EmailService } from './email.service';
 import { Public } from '../auth/public.decorator';
 import { normalizeEmail } from '../common/normalize-email';
+import {
+  OTP_DELIVERY_DELAYED_MESSAGE,
+  OTP_DELIVERY_FAILED_CODE,
+  OTP_DELIVERY_FAILED_MESSAGE,
+} from './otp-delivery.exception';
 
 /**
  * 회원가입·비밀번호 재설정 플로우에서 쓰이므로 전부 인증 없이 호출 가능.
@@ -21,6 +26,29 @@ export class EmailController {
       required: ['email'],
       properties: {
         email: { type: 'string', example: 'user@example.com' },
+        purpose: { type: 'string', enum: ['signup', 'reset'], example: 'signup' },
+      },
+    },
+  })
+  @ApiResponse({
+    status: 201,
+    description:
+      '발송 접수. Resend 응답이 8초를 넘으면 `delivery: "delayed"`와 지연 안내 문구를 함께 돌려준다(행 유지, #247).',
+    schema: {
+      example: { success: true, delivery: 'delayed', message: OTP_DELIVERY_DELAYED_MESSAGE },
+    },
+  })
+  @ApiResponse({ status: 429, description: '이메일별 60초 쿨다운 또는 IP 제한' })
+  @ApiResponse({
+    status: 503,
+    description:
+      '운영 환경에서 Resend가 오류를 돌려주거나 예외가 남(#247). signup·reset 응답이 같다. 바로 다시 요청할 수 있다.',
+    schema: {
+      example: {
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: OTP_DELIVERY_FAILED_CODE,
+        message: OTP_DELIVERY_FAILED_MESSAGE,
       },
     },
   })
@@ -35,7 +63,11 @@ export class EmailController {
       throw new BadRequestException('이메일이 필요합니다.');
     }
     const purpose = body.purpose === 'reset' ? 'reset' : 'signup';
-    await this.emailService.sendOtp(normalizeEmail(body.email), purpose);
+    // 운영 취급 환경의 발송 실패는 서비스가 503(OtpDeliveryFailedException)을 던진다 (#247).
+    const result = await this.emailService.sendOtp(normalizeEmail(body.email), purpose);
+    if (result.delivery === 'delayed') {
+      return { success: true, delivery: 'delayed', message: OTP_DELIVERY_DELAYED_MESSAGE };
+    }
     return { success: true, message: '인증번호가 발송되었습니다.' };
   }
 

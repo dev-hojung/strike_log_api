@@ -5,6 +5,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { FindOperator } from 'typeorm';
 import {
   EMAIL_ALREADY_REGISTERED,
   EMAIL_NOT_VERIFIED,
@@ -44,6 +45,8 @@ function makeWorld() {
   const matches = (row: OtpRow, where: any) =>
     Object.entries(where).every(([k, v]) => {
       if (k === 'created_at') return true; // purge 경로(LessThan)는 이 테스트에서 쓰지 않는다
+      // #247: 발송 성공 뒤 "새 행 제외" 삭제에 Not(id)를 쓴다.
+      if (v instanceof FindOperator && v.type === 'not') return (row as any)[k] !== v.value;
       return (row as any)[k] === v;
     });
   const exhausted = (code: string) =>

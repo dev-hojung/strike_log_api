@@ -21,9 +21,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     const statusCode =
-      exception instanceof HttpException
-        ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+      exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const message =
       exception instanceof HttpException
@@ -31,7 +29,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
             const res = exception.getResponse();
             return typeof res === 'string'
               ? res
-              : (res as { message?: string }).message ?? exception.message;
+              : ((res as { message?: string }).message ?? exception.message);
           })()
         : exception instanceof Error
           ? exception.message
@@ -39,21 +37,26 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     const stack = exception instanceof Error ? exception.stack : undefined;
 
+    // 서비스가 상세 알림을 이미 보낸 예외(#247 OtpDeliveryFailedException)는 Discord만 생략한다.
+    const alreadyNotified =
+      typeof exception === 'object' &&
+      exception !== null &&
+      (exception as { alreadyNotified?: unknown }).alreadyNotified === true;
+
     // 5xx만 Discord 알림 (4xx는 알림 없음)
     if (statusCode >= 500) {
-      void this.discord.notifyError({
-        source: 'http',
-        title: `HTTP ${statusCode} Error`,
-        message,
-        stack,
-        statusCode,
-        requestPath: `${request.method} ${request.url}`,
-      });
+      if (!alreadyNotified) {
+        void this.discord.notifyError({
+          source: 'http',
+          title: `HTTP ${statusCode} Error`,
+          message,
+          stack,
+          statusCode,
+          requestPath: `${request.method} ${request.url}`,
+        });
+      }
 
-      this.logger.error(
-        `[${statusCode}] ${request.method} ${request.url} — ${message}`,
-        stack,
-      );
+      this.logger.error(`[${statusCode}] ${request.method} ${request.url} — ${message}`, stack);
     }
 
     // NestJS 기본 동작과 동일한 응답 형식 유지

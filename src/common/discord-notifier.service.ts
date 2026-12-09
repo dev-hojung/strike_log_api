@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { runtimeEnvLabel } from './runtime-env';
 
 export interface DiscordNotifyOptions {
   source: 'http' | 'cron' | string;
@@ -8,6 +9,8 @@ export interface DiscordNotifyOptions {
   statusCode?: number;
   requestPath?: string;
   extra?: unknown;
+  /** 같은 fingerprint 재전송을 막는 간격(ms). 생략하면 60초 (#247: OTP 발송 실패는 10분). */
+  dedupWindowMs?: number;
 }
 
 export interface DiscordInquiryOptions {
@@ -252,21 +255,22 @@ export class DiscordNotifierService implements OnModuleInit {
 
   /**
    * Discord embed으로 에러를 알린다 (에러 채널).
-   * - de-dup: 동일 fingerprint는 60초 내 1회만 전송
+   * - de-dup: 동일 fingerprint는 dedupWindowMs(기본 60초) 내 1회만 전송
    * - fire-and-forget: 호출자는 await 없이 void로 호출할 것
    * - 알림 자체 실패는 warn 로그로 흘려보냄 (throw 금지)
    */
   async notifyError(opts: DiscordNotifyOptions): Promise<void> {
     if (!this.errorChannel.url) return;
 
-    const { source, title, message, stack, statusCode, requestPath, extra } = opts;
+    const { source, title, message, stack, statusCode, requestPath, extra, dedupWindowMs } = opts;
 
     // de-dup fingerprint
     const firstStackLine = stack ? stack.split('\n')[1]?.trim() ?? '' : '';
     const fingerprint = `${title}::${firstStackLine || message.slice(0, 100)}`;
     const now = Date.now();
     const last = this.lastSent.get(fingerprint) ?? 0;
-    if (now - last < DiscordNotifierService.DEDUP_WINDOW_MS) return;
+    const window = dedupWindowMs ?? DiscordNotifierService.DEDUP_WINDOW_MS;
+    if (now - last < window) return;
     this.lastSent.set(fingerprint, now);
 
     // embed color
@@ -344,7 +348,8 @@ export class DiscordNotifierService implements OnModuleInit {
   onModuleInit(): void {
     if (!this.errorChannel.url) return;
     if (process.env.DISCORD_NOTIFY_STARTUP !== 'on') return;
-    const env = process.env.NODE_ENV ?? 'development';
+    // 실제 동작 모드. 미설정이면 'production (NODE_ENV unset)' (#246).
+    const env = runtimeEnvLabel();
     const embed: DiscordEmbed = {
       title: `🟢 Strike Log API 시작됨`,
       description: `환경: \`${env}\`\nDiscord webhook 연동 정상.`,

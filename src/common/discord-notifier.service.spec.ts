@@ -201,3 +201,46 @@ describe('Discord 텍스트 유틸', () => {
     expect(formatElapsedKo(new Date(now.getTime() - 26 * 3600_000), now)).toBe('1일 전');
   });
 });
+
+describe('DiscordNotifierService 부팅 알림 환경 표시 (#246 T7)', () => {
+  const KEYS = ['NODE_ENV', 'DISCORD_ERROR_WEBHOOK_URL', 'DISCORD_NOTIFY_STARTUP'];
+  const saved: Record<string, string | undefined> = {};
+  let fetchMock: jest.Mock;
+
+  beforeEach(() => {
+    for (const k of KEYS) saved[k] = process.env[k];
+    process.env.DISCORD_ERROR_WEBHOOK_URL = 'https://discord.test/error';
+    process.env.DISCORD_NOTIFY_STARTUP = 'on';
+    fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 204, statusText: '' });
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    for (const k of KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  const startupDescription = async () => {
+    new DiscordNotifierService().onModuleInit();
+    await new Promise((r) => setImmediate(r));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string) as {
+      embeds: { description: string }[];
+    };
+    return body.embeds[0].description;
+  };
+
+  it('NODE_ENV 미설정이면 "production (NODE_ENV unset)"으로 표시한다 (development 아님)', async () => {
+    delete process.env.NODE_ENV;
+    const desc = await startupDescription();
+    expect(desc).toContain('환경: `production (NODE_ENV unset)`');
+    expect(desc).not.toContain('development');
+  });
+
+  it('NODE_ENV=production이면 "production"으로 표시한다', async () => {
+    process.env.NODE_ENV = 'production';
+    expect(await startupDescription()).toContain('환경: `production`');
+  });
+});

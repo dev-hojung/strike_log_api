@@ -37,11 +37,13 @@
 **요청 바디**:
 ```json
 {
-  "email": "user@example.com"
+  "email": "user@example.com",
+  "purpose": "signup"
 }
 ```
+`purpose`는 `signup`(기본) 또는 `reset`.
 
-**응답** (성공 200):
+**응답** (성공 201):
 ```json
 {
   "success": true,
@@ -49,9 +51,31 @@
 }
 ```
 
+**응답** (Resend 응답이 8초를 넘음, 201, #247):
+```json
+{
+  "success": true,
+  "delivery": "delayed",
+  "message": "메일 발송이 지연되고 있어요. 잠시 후 메일함을 확인해 주세요."
+}
+```
+행은 남겨 두므로 메일이 늦게 오면 그 코드로 인증할 수 있다. 늦은 호출이 결국 실패하면(운영) 그 행을 지우고 Discord에 `late_failure`로 알린다.
+
 **예외**:
 - `400 Bad Request`: 이메일 필드 누락 시 "이메일이 필요합니다."
 - `429 Too Many Requests`: IP당 60초 3회 / 1시간 10회 초과, 또는 같은 이메일로 60초 내 재요청 시
+- `503 Service Unavailable` (#247, 운영 취급 환경만): Resend가 오류를 돌려주거나 예외가 남. signup·reset 응답이 같다(계정 존재 노출 없음).
+  ```json
+  {
+    "statusCode": 503,
+    "error": "Service Unavailable",
+    "code": "OTP_DELIVERY_FAILED",
+    "message": "인증 메일을 보내지 못했어요. 잠시 후 다시 시도해 주세요."
+  }
+  ```
+  방금 저장한 행만 지우므로 이메일 쿨다운이 풀려 바로 다시 요청할 수 있고, 직전에 받은 코드는 계속 쓸 수 있다.
+  `development`·`test`에서는 지금처럼 성공으로 응답하고 OTP를 콘솔에 출력한다.
+- `500`: DB 저장 오류 (예전에는 성공으로 삼켰다)
 
 ---
 
@@ -87,15 +111,22 @@
 
 `EmailService` (`src/email/email.service.ts`)
 
-### `sendOtp(email: string): Promise<boolean>`
+### `sendOtp(email, purpose): Promise<SendOtpResult>` (#247)
+
+`SendOtpResult = { delivery: 'sent' | 'delayed' | 'dev_fallback' }`
 
 0. 이메일별 재발송 쿨다운 검사: 같은 주소로 최근 발송 후 60초 미경과 시 `429` throw (`OTP_RESEND_COOLDOWN_MS`)
 1. 6자리 난수 OTP 코드 생성
-2. 동일 이메일의 미인증 코드 삭제 (최신 코드만 유지)
-3. 새 인증번호를 DB 저장
-4. 콘솔에 OTP 출력 (개발/테스트 용도)
-5. Resend API를 통해 HTML 이메일 발송
-6. 성공 여부 반환 (도메인 미인증 상황에서도 `true` 반환하여 테스트 진행 가능)
+2. 새 인증번호를 DB 저장 (DB 예외는 감싸지 않고 그대로 던진다 → 500)
+3. `development`·`test`면 콘솔에 OTP 출력
+4. Resend 발송 (`OTP_SEND_TIMEOUT_MS` = 8초 제한, 앱 Dio 10초보다 짧게)
+5. 결과별 처리
+   - 성공 → 같은 이메일의 **다른** 미인증 행 삭제(`id: Not(newId)`) → `sent`
+   - 8초 초과 → 행 유지 → `delayed` (늦은 결과는 후처리: 성공이면 이전 행 정리, 운영 실패면 새 행 삭제 + 알림)
+   - 오류·예외 + dev-like → 경고 로그, 행 유지 → `dev_fallback`
+   - 오류·예외 + 운영 취급 → **새 행만** id로 삭제 → 로그(`[Email] OTP 발송 실패 purpose= to=<마스킹> kind= resend=<이름>/<상태>`) → Discord(`OTP_FAILURE_NOTIFY_DEDUP_MS` 10분 묶음) → `OtpDeliveryFailedException`(503)
+- 로그·Discord에는 OTP, 이메일 원문, Resend/예외 메시지 원문을 넣지 않는다(오류 이름·상태 코드만).
+- `OtpDeliveryFailedException.alreadyNotified = true` → `AllExceptionsFilter`가 일반 5xx Discord 알림을 생략한다(중복 방지).
 
 ### `verifyOtp(email: string, code: string): Promise<boolean>`
 

@@ -111,10 +111,7 @@ export class EmailService {
     this.resend = new Resend(apiKey || 'your_resend_api_key');
   }
 
-  async sendOtp(
-    email: string,
-    purpose: OtpPurpose = 'signup',
-  ): Promise<SendOtpResult> {
+  async sendOtp(email: string, purpose: OtpPurpose = 'signup'): Promise<SendOtpResult> {
     // 이메일별 재발송 쿨다운: 같은 주소로 가장 최근 발송 후 60초가 안 지났으면 거부.
     // (IP 기반 throttler를 우회해도 특정 메일함으로의 OTP 폭탄을 막는다.)
     const lastSent = await this.emailAuthRepository.findOne({
@@ -205,8 +202,7 @@ export class EmailService {
     otpCode: string,
   ): Promise<DeliveryOutcome> {
     const fromAddress =
-      this.configService.get<string>('RESEND_FROM_ADDRESS') ??
-      'Strike Log <noreply@strikelog.xyz>';
+      this.configService.get<string>('RESEND_FROM_ADDRESS') ?? 'Strike Log <noreply@strikelog.xyz>';
 
     const isReset = purpose === 'reset';
     const subject = isReset
@@ -298,9 +294,7 @@ export class EmailService {
     outcome: Extract<DeliveryOutcome, { kind: 'error' | 'exception' }>,
   ): void {
     const resend =
-      outcome.kind === 'error'
-        ? `${outcome.name}/${outcome.statusCode ?? '-'}`
-        : outcome.name;
+      outcome.kind === 'error' ? `${outcome.name}/${outcome.statusCode ?? '-'}` : outcome.name;
     this.logger.error(
       `[Email] OTP 발송 실패 purpose=${purpose} to=${emailForLog(email)} kind=${kind} resend=${resend}`,
     );
@@ -381,9 +375,7 @@ export class EmailService {
 
     // 오답 로그는 development·test에서만 (fail-closed, #246).
     if (isDevLike()) {
-      console.warn(
-        `[Email Auth Failed] (${email}) 인증번호가 일치하지 않습니다.`,
-      );
+      console.warn(`[Email Auth Failed] (${email}) 인증번호가 일치하지 않습니다.`);
     }
     return false;
   }

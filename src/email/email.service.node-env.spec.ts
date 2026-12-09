@@ -110,7 +110,11 @@ describe('EmailService NODE_ENV fail-closed 로그 (#246)', () => {
     async (_n, env) => {
       setEnv(env);
       const { service, stored } = makeSendService({
-        error: { name: 'validation_error', statusCode: 403, message: `domain not verified ${EMAIL}` },
+        error: {
+          name: 'validation_error',
+          statusCode: 403,
+          message: `domain not verified ${EMAIL}`,
+        },
       });
       await expect(service.sendOtp(EMAIL, 'reset')).rejects.toBeInstanceOf(
         OtpDeliveryFailedException,

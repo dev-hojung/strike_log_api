@@ -69,6 +69,7 @@ npm run build && npm run start:prod   # 운영 모드 (NODE_ENV=production)
 |---|---|---|
 | OTP 원문·이메일 콘솔 출력 (`[Email Auth OTP/…]`) | 출력 | 출력 안 함 |
 | 인증 로그(verify-otp·Resend 실패)의 이메일 | 원문 | `bo***@gmail.com` 형태로 마스킹 |
+| `POST /email/send-otp` Resend 오류·예외 (#247) | 성공 응답 + 콘솔 OTP(행 유지) | `503 OTP_DELIVERY_FAILED` + 새 행 삭제 + Discord 알림(10분 묶음) |
 | `TYPEORM_SYNCHRONIZE=true` 적용 / `schema` 로그 | 적용 | 항상 꺼짐 |
 | Swagger(`/api`) | 열림 | 404 |
 | `.env.<NODE_ENV>(.local)` 파일 로드 | 그 값의 파일 | 미설정이면 `.env.local`, `.env`만 |

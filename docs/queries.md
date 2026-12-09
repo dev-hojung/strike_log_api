@@ -196,9 +196,12 @@ npm run migration:show
 
 ### 헬스체크
 ```bash
-curl -sS -o /dev/null -w "HTTP %{http_code}\n" https://strikelogapi-production.up.railway.app/
+curl -sS -o /dev/null -w "HTTP %{http_code}\n" https://strikelogapi-production.up.railway.app/health   # 200이 정상
+# Swagger는 운영에서 꺼져 있다. 아래는 404가 정상 (200이면 노출 상태이므로 확인 필요)
 curl -sS -o /dev/null -w "HTTP %{http_code}\n" https://strikelogapi-production.up.railway.app/api
+curl -sS -o /dev/null -w "HTTP %{http_code}\n" https://strikelogapi-production.up.railway.app/api-json
 ```
+> Swagger(`/api`, `/api-json`, `/api-yaml`)는 `NODE_ENV`가 `development`·`test`일 때만 열린다. 운영(`production`·값 없음)에서는 404다. 헬스체크는 `/health`로 한다.
 
 ### 배포 로그 (CLI 설치 시)
 ```bash
@@ -217,7 +220,7 @@ railway logs --service mysql
 ## 10. 인증/JWT 테스트
 
 ```bash
-# 로그인 → 토큰 발급 (실제 엔드포인트는 swagger /api 참조)
+# 로그인 → 토큰 발급 (실제 엔드포인트는 로컬 `npm run start:dev` 후 http://localhost:<PORT>/api 참조. 운영 /api는 404)
 curl -X POST https://strikelogapi-production.up.railway.app/users/login \
   -H 'Content-Type: application/json' \
   -d '{"email":"foo@bar.com","password":"pw"}'
@@ -252,4 +255,4 @@ curl -H "Authorization: Bearer <JWT>" \
 | `ECONNREFUSED 127.0.0.1:3306` | DB 환경변수 누락 | Variables 탭에 `MYSQLHOST` 등 5개 있는지 확인 |
 | `Table 'railway.X' doesn't exist` | 마이그레이션 미실행 | `SELECT * FROM typeorm_migrations` 로 적용 이력 확인 |
 | `Firebase Admin init skipped: Failed to parse private key` | PEM의 `\n` 이중 escape | `.env`에서 백슬래시 하나(`\n`) 확인 |
-| Swagger 200인데 API 401 | JWT 미첨부 | `@Public()` 없는 라우트는 Authorization 헤더 필요 |
+| 로컬 Swagger(`start:dev`)는 200인데 API 401 | JWT 미첨부 | `@Public()` 없는 라우트는 Authorization 헤더 필요 |

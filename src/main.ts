@@ -48,29 +48,38 @@ async function bootstrap() {
     next();
   });
 
-  const config = new DocumentBuilder()
-    .setTitle('Strike Log API')
-    .setDescription('볼링 클럽 관리 API')
-    .setVersion('1.0')
-    .addBearerAuth(
-      {
-        type: 'http',
-        scheme: 'bearer',
-        bearerFormat: 'JWT',
-        in: 'header',
-      },
-      'access-token',
-    )
-    .build();
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api', app, document);
+  // Swagger(/api, /api-json, /api-yaml)는 development·test에서만 연다 (fail-closed 허용 목록).
+  // NODE_ENV가 없거나 production·그 밖의 값이면 등록하지 않아 404가 된다.
+  // 아래 nodeEnv의 기본값('development')을 쓰지 않고 원래 env 값으로 판단한다.
+  const rawNodeEnv = process.env.NODE_ENV;
+  const swaggerEnabled = rawNodeEnv === 'development' || rawNodeEnv === 'test';
+  if (swaggerEnabled) {
+    const config = new DocumentBuilder()
+      .setTitle('Strike Log API')
+      .setDescription('볼링 클럽 관리 API')
+      .setVersion('1.0')
+      .addBearerAuth(
+        {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+          in: 'header',
+        },
+        'access-token',
+      )
+      .build();
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup('api', app, document);
+  }
 
   const port = process.env.PORT || 3001;
   const nodeEnv = process.env.NODE_ENV ?? 'development';
   // 호스트 인자를 명시하지 않아 Node가 IPv4+IPv6 듀얼스택으로 listen하도록 한다 (Railway 호환).
   await app.listen(port);
   console.log(`[${nodeEnv}] Application is running on port ${port}`);
-  console.log(`Swagger UI: /api`);
+  console.log(
+    swaggerEnabled ? 'Swagger UI: /api' : `Swagger: disabled (NODE_ENV=${rawNodeEnv ?? 'unset'})`,
+  );
 
   // 운영 logging=['error','warn']이라 마이그레이션 성공 로그가 없으므로 마지막 적용분 1줄을 남긴다.
   // 조회 실패는 여기서 삼켜 서버를 계속 띄운다 (아래 bootstrap catch로 넘기지 않음).
@@ -84,7 +93,7 @@ async function bootstrap() {
   }
 }
 // DB 연결·마이그레이션 실패는 NestFactory.create 안(ExceptionsZone)에서 이미 exit 1로 끝난다.
-// 여기서는 create 이후 실패(listen 포트 충돌, 라이프사이클 훅, Swagger 등)를 잡는다.
+// 여기서는 create 이후 실패(listen 포트 충돌, 라이프사이클 훅, Swagger(dev·test만) 등)를 잡는다.
 // DB 풀·cron 핸들이 열려 있어 exitCode만으로는 끝나지 않을 수 있으므로 exit(1)로 종료한다.
 bootstrap().catch((err) => {
   console.error('Error starting server', err);

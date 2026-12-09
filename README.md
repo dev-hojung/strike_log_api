@@ -97,7 +97,8 @@ NestJS 런타임에서는 `app.module.ts`의 `migrationsRun: true`로 부팅 시
 ### 적용된 마이그레이션
 `src/migrations/`의 파일 전체가 적용 대상이다 (목록은 폴더를 참고). 2026-12-08 기준 30개이며 첫 파일은 `1776754037207-InitBaseline`, 마지막 파일은 `1807000000000-CreateAuthSessions`이다. 적용 기록은 DB의 `typeorm_migrations` 테이블에 남는다.
 
-- 부팅 실패 처리: DB 연결·마이그레이션 실패는 `NestFactory.create` 안에서 Nest가 exit 1로 종료한다. 그 밖의 부팅 실패(포트 충돌, 라이프사이클 훅, Swagger 등)는 `main.ts`의 catch에서 `process.exit(1)`로 종료한다. 두 경우 모두 Railway에서 크래시로 보인다.
+- 부팅 실패 처리: DB 연결·마이그레이션 실패는 `NestFactory.create` 안에서 Nest가 exit 1로 종료한다. 그 밖의 부팅 실패(포트 충돌, 라이프사이클 훅, Swagger 문서 생성(dev·test만) 등)는 `main.ts`의 catch에서 `process.exit(1)`로 종료한다. 두 경우 모두 Railway에서 크래시로 보인다.
+- Swagger(`/api`, `/api-json`, `/api-yaml`)는 `NODE_ENV`가 `development`·`test`일 때만 등록된다(`npm run start:dev`). `production`·값 없음·그 밖의 값이면 등록하지 않아 404다(fail-closed). 운영 헬스체크는 `/health`를 쓴다.
 - 부팅에 성공하면 `[migrations] last=<마지막 마이그레이션 이름>` 1줄이 로그에 찍힌다. 조회에 실패하면 `[migrations] last=unknown` warn만 남기고 서버는 계속 동작한다.
 
 ### 운영 적용 확인 (대표, 조회만)

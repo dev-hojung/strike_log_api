@@ -101,7 +101,6 @@ export const PRIVACY_POLICY_HTML = `<!DOCTYPE html>
     <ul>
       <li>Google LLC (Firebase Cloud Messaging) — 푸시 알림 전송</li>
       <li>Google LLC (AdMob) — 광고 게재 및 광고 식별자 처리</li>
-      <li>Functional Software, Inc. (Sentry) — 오류 진단 로그 수집</li>
       <li>각 수탁사는 위탁 업무 수행 목적 이외에 개인정보를 이용하지 않으며, 운영자는 수탁사가 정한 개인정보 보호 약관을 준수합니다.</li>
     </ul>
 

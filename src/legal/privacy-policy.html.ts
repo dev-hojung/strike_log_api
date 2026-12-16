@@ -72,6 +72,7 @@ export const PRIVACY_POLICY_HTML = `<!DOCTYPE html>
       <li>필수: 이메일 주소, 비밀번호(단방향 암호화), 닉네임</li>
       <li>선택: 프로필 이미지</li>
       <li>서비스 이용 과정 자동 수집: 게임 점수·플레이 일자·위치(볼링장명), 시리즈 기록, 클럽 가입/활동 내역, 기기 식별자, 광고 식별자(Advertising ID), FCM 토큰, OS/앱 버전, 오류 로그</li>
+      <li>광고 SDK 자동 수집: Google 모바일 광고 SDK가 광고 운영·개선을 위해 진단 정보(충돌·성능 정보 등)를 수집할 수 있습니다.</li>
     </ul>
 
     <h2>2. 개인정보 수집 및 이용 목적</h2>
@@ -100,7 +101,7 @@ export const PRIVACY_POLICY_HTML = `<!DOCTYPE html>
     <h2>5. 개인정보 처리의 위탁</h2>
     <ul>
       <li>Google LLC (Firebase Cloud Messaging) — 푸시 알림 전송</li>
-      <li>Google LLC (AdMob) — 광고 게재 및 광고 식별자 처리</li>
+      <li>Google LLC (AdMob) — 광고 게재, 광고 식별자 처리 및 광고 SDK 진단 정보 수집</li>
       <li>각 수탁사는 위탁 업무 수행 목적 이외에 개인정보를 이용하지 않으며, 운영자는 수탁사가 정한 개인정보 보호 약관을 준수합니다.</li>
     </ul>
 

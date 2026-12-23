@@ -11,7 +11,7 @@ Strike Log 앱(Flutter)의 NestJS 백엔드. 볼링 점수/시리즈/클럽/알�
 - **인증**: JWT (Bearer 토큰, `@Public()` 데코레이터로 무인증 라우트 지정)
 - **실시간**: Socket.IO (클럽 게임 점수 공유)
 - **푸시**: Firebase Admin SDK (FCM)
-- **스케줄**: `@nestjs/schedule` (체험판 만료 리마인더 등)
+- **스케줄**: 예약 작업 8개. API 안(`SCHEDULER_MODE=in_process`, 기본) 또는 Railway Cron 러너(`src/cron-runner.ts`, `external`)로 실행 — 아래 「예약 작업(스케줄러)」 (#564)
 
 ## 디렉터리 구조
 
@@ -20,6 +20,8 @@ src/
 ├── main.ts                — 부트스트랩, CORS, PORT
 ├── app.module.ts          — TypeOrm + 모든 도메인 모듈 + 전역 JwtAuthGuard
 ├── data-source.ts         — TypeORM CLI(마이그레이션)용 DataSource
+├── cron-runner.ts         — Railway Cron 러너 진입점 (10분마다 실행 후 종료, #564)
+├── scheduled-jobs/        — 예약 작업 목록·회차 판정·실행기·SCHEDULER_MODE (#564)
 ├── auth/                  — JwtAuthGuard, @Public, @CurrentUser
 ├── users/                 — 회원/프로필/인증
 ├── email/                 — 이메일 OTP
@@ -98,6 +100,8 @@ DISCORD_INQUIRY_WEBHOOK_URL=... # (선택) 인앱 문의 알림 채널
 DISCORD_CLUB_REQUEST_WEBHOOK_URL=...  # (선택) 클럽 생성 신청 알림 채널. 없으면 문의 채널로 대체
 DISCORD_CLUB_REQUEST_MENTION=<@사용자ID>  # (선택) 클럽 신청 알림 멘션
 APP_MIN_BUILD_ANDROID=0         # (선택) 최소 지원 Android 빌드 번호(versionCode). 0/없음 = 강제 업데이트 안 함 (#174)
+SCHEDULER_MODE=in_process       # (선택, #564) in_process(기본)=API가 예약 작업 실행 / external=Railway Cron 러너가 실행
+DB_POOL_IDLE_TIMEOUT_MS=        # (선택, #564) 양의 정수(ms)면 유휴 DB 연결을 그 시간 뒤 모두 닫음. Serverless 켤 때 60000 권장
 APP_MIN_BUILD_IOS=0             # (선택) 최소 지원 iOS 빌드 번호(CFBundleVersion = pubspec +N). iOS 출시됨(App Store id6782319771). 올리기 전 아래 "iOS 올리기 조건" 확인
 ```
 
@@ -235,3 +239,126 @@ git push origin <sha>:refs/heads/production   # force(-f) 금지
 - [ ] Railway MySQL 백업(스냅샷)이 최근 것으로 있다 (대표 확인, 백업 기능 범위는 추정)
 - [ ] 사용자가 적은 시간대에 반영한다
 - [ ] 반영 후 `/health` 200, Railway 로그에 마이그레이션 오류가 없다 + `typeorm_migrations` 조회로 적용 확인 (위 "운영 적용 확인" 절)
+
+## 예약 작업(스케줄러) (#564)
+
+Railway Serverless(App Sleeping)로 API가 사용자 없을 때 잠들 수 있게, 예약 작업을 API 프로세스 밖에서도 돌릴 수 있게 했다.
+작업 목록·주기는 `src/scheduled-jobs/job-schedule.ts` 한 곳에서 정한다. 유휴 상태 점검 근거는 `docs/scheduler-idle-check.md`.
+
+### 두 실행 모드
+
+| `SCHEDULER_MODE` | 누가 실행 | API 안 타이머 |
+|---|---|---|
+| `in_process` (기본, 값 없음·오타 포함) | API가 #564 이전 `@Cron`과 같은 표현식으로 7개 등록 | cron 7개 + 게임방 정리(소켓 연결 중) |
+| `external` | Railway Cron 서비스가 10분마다 `node dist/cron-runner.js` 실행 | 게임방 정리(소켓 연결 중)만. 사용자가 없으면 **0개** |
+
+부팅 로그 1줄로 확인한다: `[scheduler] mode=external jobs=0`.
+
+### 작업 표
+
+| id | 함수 | in_process cron | 러너 정시 회차 | 보충 범위 | 지연 경고 | 중복 방지 |
+|---|---|---|---|---|---|---|
+| `club-event-reminder` | `ClubEventReminderService.run` | `0 */10 * * * *` | 매 회차 (10분) | — | 35분 | `reminder_sent` **선점 UPDATE** 후 발송, 실패 시 되돌림 (#564) |
+| `creation-request-reminder` | `CreationRequestReminderService.run` | `0 0-23/1 * * *` (매시) | 매시 00분 | 50분 | 2시간 10분 | `admin_reminded_at` 선점 (#123) |
+| `email-auth-purge` | `EmailService.purgeOldAuthRecords` | `0 0-23/1 * * *` (매시) | 매시 00분 | 50분 | 2시간 10분 | DELETE (멱등) |
+| `auth-session-cleanup` | `AuthSessionService.cleanupExpired` | `0 30 4 * * *` | 서버 TZ 04:30 | 6시간 | 26시간 | DELETE (멱등) |
+| `deleted-account-trial-purge` | `DeletedAccountTrialCleanupService.purgeExpired` | `0 40 4 * * *` | 서버 TZ 04:40 | 6시간 | 26시간 | DELETE (멱등) |
+| `trial-reminder` | `TrialReminderService.run` | `0 09 * * *` | 서버 TZ 09:00 | 6시간 | 26시간 | `reminder_*_sent` 플래그 |
+| `system-notice-daily` | `SystemNoticesService.runDailyBroadcasts` | `0 0 * * *` (UTC) | UTC 00:00 (= KST 09:00) | 6시간 | 26시간 | `last_pushed_at` KST 날짜 |
+| `game-rooms-sweep` | `GameRoomsService.sweepStale` | — (API는 소켓 연결 중 30초 타이머) | 매 회차 (10분) | — | 35분 | `leaveRoomIfAbandoned`(방 행 잠금 후 재확인), DELETE |
+
+- 회차 시각 = (실행 시작 시각 + 1분)을 10분 단위로 **내림**. Railway Cron은 일찍 시작하지 않고 몇 분 늦게 시작할 수 있으므로(공식 문서)
+  늦게 시작한 실행은 원래 회차로 판정한다: 00:06 → 00:00, 04:36 → 04:30(04:40 작업을 일찍 돌리지 않음), 03:59:30 → 04:00.
+- 9분 넘게 늦거나 실행이 통째로 건너뛰어진(SKIPPED) 회차는 아래 「실행 기록」으로 다음 실행이 보충한다. 보충 범위가 지나면 보충하지 않는다.
+  실행 기록 테이블이 없으면 보조 모드로 1회차 누락까지만 보충한다(아래 「테이블이 없을 때」).
+- "서버 TZ"는 프로세스의 `TZ` 환경변수(없으면 UTC). **러너와 API의 `TZ`가 같아야 한다** (정기전 `event_date`가 시간대 없는 값이라 서버 로컬 시각과 비교함).
+- 게임방: 인증된 소켓이 1개 이상이면 API 안에서 30초마다 끊긴 참가자 정리 + 방 갱신 broadcast + 오래된 방 삭제. 0개가 되면 35초 뒤 마지막 1번 후 타이머 정지.
+  연결이 없을 때 남은 것은 러너가 10분마다 정리한다(broadcast 없음). 그래서 연결이 전혀 없을 때 오래된 대기방 삭제는 최대 10분 늦어진다(1시간 → 최대 1시간 10분).
+  러너는 broadcast할 수 없으므로 **2분 넘게 끊겼고 같은 방에 연결된 참가자가 한 명도 없는** 참가자만 정리한다. 이 조건은 방 행을 `pessimistic_write`로 잠근 뒤
+  다시 확인한다(`GameRoomsService.leaveRoomIfAbandoned`). `joinRoom`도 같은 행을 잠그므로 재접속과 겹쳐도 "러너가 먼저 정리 → 재접속자는 정리된 상태를 받음" 또는
+  "재접속이 먼저 → 러너가 건너뜀" 둘 중 하나다. 연결된 참가자가 있는 방은 API 30초 타이머가 leave + broadcast를 맡는다 (#564 QA 3차, 테스트 `game-rooms.runner-race.spec.ts`).
+  `leaveRoom`도 방 행을 먼저 잠그도록 바꿔 세 경로의 잠금 순서(방 → 참가자)를 맞췄다.
+- 실패 감지: 8개 작업 모두 실패하면 실행기(`ScheduledJobExecutor`)가 Discord 알림 1번 + 러너 종료 코드 1로 남긴다.
+  원래 함수 안에서 오류를 삼키던 `email-auth-purge`·`auth-session-cleanup`·`deleted-account-trial-purge`·`system-notice-daily`·`game-rooms-sweep`은
+  실행기가 `{ rethrow: true }`로 부른다 (#564 QA). 옵션 없이 부르는 다른 경로(게이트웨이 30초 타이머 등)는 #564 이전과 같다.
+  in_process 모드도 같은 실행기를 쓰므로, 이 5개 작업이 실패하면 이제 Discord `Cron failed: …` 알림이 나간다(전에는 error 로그만).
+
+### 러너 동작
+
+- `NestFactory.createApplicationContext` — HTTP·WebSocket 포트를 열지 않는다. API에 접속하지 않고 MySQL에만 접속한다.
+- `migrationsRun: false` — 마이그레이션은 API만 적용한다. 부팅 backfill(`GroupsService.onModuleInit`)도 건너뛴다.
+- 작업은 순서대로 1개씩, 작업당 제한 4분, 전체 9분. 하나가 실패해도 나머지는 실행한다.
+- 작업 하나가 제한 시간을 넘기면 실패로 기록하고 **남은 작업은 실행하지 않고** 종료한다(멈춘 작업과 다음 작업이 겹치지 않게).
+  남은 작업은 실행 기록이 있으면 다음 회차에 보충된다(기록이 없으면 매시·매일 작업만 다음 회차에 1번 더 돈다).
+- 실패하면 Discord 오류 채널에 #564 이전과 같은 제목(`Cron failed: …`)으로 1번 알리고 종료 코드 1. Railway 실행 기록에 실패로 남는다.
+- 끝나면 Discord 발송 대기(`flush`) → DB 연결 종료 → `process.exit`. 9분 30초가 지나면 강제 종료한다 (Railway는 이전 실행이 안 끝났으면 다음 실행을 건너뜀).
+- 로그: 시작 `[cron-runner] slot=… start=… ledger=on|off jobs=n id,id(catch-up),id(repeat),…`,
+  작업마다 `[cron-runner] slot=2026-12-24T04:30:00.000Z job=auth-session-cleanup reason=on-time due=… ok ms=42`, 마지막에 `done jobs=3 ok=3 fail=0 ms=…`.
+
+### 실행 기록 (`scheduled_job_runs`, 러너 전용)
+
+러너는 작업마다 마지막 시도 회차·시도 횟수·마지막 성공 회차·마지막 오류·마지막 경고 시각을 DB 테이블 `scheduled_job_runs`에 남긴다 (`src/scheduled-jobs/job-run-ledger.service.ts`).
+API는 이 테이블을 쓰지 않는다. 시각은 모두 epoch ms(BIGINT)라 서버 TZ와 관계없다.
+
+- **보충**: 작업마다 보충 범위 안의 가장 최근 정시 회차를 구하고, 마지막 성공 회차가 그보다 이전이면 실행한다. 이미 성공했으면 같은 회차를 다시 돌리지 않는다(같은 회차 실행이 두 번 떠도 1번).
+- **재시도**: 실패한 회차는 다음 실행에서 다시 시도하되 같은 회차는 최대 3번까지 (실패 알림이 10분마다 쌓이지 않게). 그 뒤에는 다음 정시 회차를 기다린다.
+- **지연 경고**: 실행이 끝날 때마다 마지막 성공이 「지연 경고」 기준보다 오래된 작업이 있으면 Discord `Cron runner: 예약 작업 지연`을 보낸다. 같은 작업은 6시간에 1번.
+- **테이블이 없을 때(보조 모드, 시작 로그 `ledger=off`)**: 경고 로그 1줄(`[ledger] scheduled_job_runs 테이블이 없어…`)을 남기고
+  정시 회차 작업을 실행하고, 매시·매일 작업은 **바로 다음 회차에 1번 더**(`reason=repeat`) 실행한다. 그래서 회차 1개가 SKIPPED되거나 9분 넘게 늦어도 빠지지 않는다.
+  두 번째 실행은 작업 표 "중복 방지" 열의 선점·플래그·멱등 DELETE 때문에 할 일이 없다(중복 발송 없음). 한계: 연속 2회차 이상 빠지면 보충하지 못하고, 지연 경고가 꺼져 있다.
+  그래서 보조 모드에서는 하루 1번(UTC 00:00 회차) Discord `Cron runner: 실행 기록 없음 (보조 모드)`을 보낸다. 기록 쓰기가 실패해도 작업 결과는 바꾸지 않는다.
+- 테이블 마이그레이션은 아직 저장소에 없다. 초안과 확인 SQL은 `docs/scheduler-job-ledger.md` (대표 확인 필요).
+- `--job` 수동 실행도 기록한다. 성공하면 그 회차의 예약 실행은 건너뛴다.
+
+### 수동 실행 (`npm run build` 후)
+
+```bash
+npm run cron:list                                   # 작업 id·실행 조건 (DB 접속 없음, .env 안 읽음)
+npm run cron:plan                                   # 지금 회차의 정시 작업 + 기록 없을 때 반복할 작업 (DB 접속 없음. 보충은 실행 기록에 따라 더해짐)
+npm run cron:plan -- --at 2026-12-24T09:00:00Z      # 특정 시각 회차 확인
+npm run cron:job -- club-event-reminder             # 그 작업 1개만 지금 실행 (DB 접속, 실행 후 종료)
+npm run cron:run                                    # 지금 회차 작업 실행 (Railway Cron과 같음)
+```
+
+`cron:job`·`cron:run`은 실제 DB에 접속하고 알림을 보낸다. 로컬에서는 로컬 DB 환경변수로만 실행한다.
+
+### 러너 환경변수 (Railway Cron 서비스)
+
+API와 같은 값을 Railway 참조 변수(`${{strike_log_api.VAR}}`)나 공유 변수로 연결한다. 비밀값은 대표가 연결한다.
+
+| 변수 | 필요 이유 |
+|---|---|
+| `MYSQLHOST`·`MYSQLPORT`·`MYSQLUSER`·`MYSQLPASSWORD`·`MYSQLDATABASE` | DB 접속 |
+| `NODE_ENV=production`, `TZ`(API에 있을 때만, 같은 값) | 운영 모드·서버 TZ 작업 시각 |
+| `JWT_SECRET` | AuthModule의 JWT 전략이 부팅 때 요구함 (러너는 토큰을 쓰지 않음) |
+| `FIREBASE_PROJECT_ID`·`FIREBASE_CLIENT_EMAIL`·`FIREBASE_PRIVATE_KEY` (또는 `FIREBASE_SERVICE_ACCOUNT_PATH`) | FCM 푸시 발송 |
+| `DISCORD_ERROR_WEBHOOK_URL`·`DISCORD_ALERT_MENTION` | 실패 알림 |
+| `DISCORD_CLUB_REQUEST_WEBHOOK_URL`·`DISCORD_CLUB_REQUEST_MENTION`·`DISCORD_INQUIRY_WEBHOOK_URL`·`DISCORD_INQUIRY_MENTION` | 생성 신청 재알림 (클럽 채널, 없으면 문의 채널) |
+| `ADMIN_USER_IDS` | 생성 신청 재알림 대상 관리자 |
+| `RESEND_API_KEY`·`RESEND_FROM_ADDRESS` | (선택) EmailService 생성 시 읽음. 러너는 메일을 보내지 않음 |
+| `DISCORD_NOTIFY_STARTUP` | **설정하지 않음** (10분마다 시작 알림이 가지 않게) |
+| `SCHEDULER_MODE`·`PORT`·`DB_POOL_IDLE_TIMEOUT_MS` | 러너에는 필요 없음 |
+
+### Railway 설정 절차 (대표 승인 후, 대표 작업)
+
+0. **(필수 권장)** `docs/scheduler-job-ledger.md`의 마이그레이션을 저장소에 추가하고 #131 테스트 DB 왕복 검증을 한다. 추가하면 1번 Promote 때 API가 `scheduled_job_runs` 테이블을 만든다 (새 테이블만 추가, 기존 테이블 변경 없음).
+   추가하지 않아도 러너는 보조 모드로 동작하지만(1회차 누락까지만 보충, 지연 경고 없음) **4번(`SCHEDULER_MODE=external`)은 3번 로그가 `ledger=on`일 때 하는 것을 원칙으로 한다.**
+1. 이 코드를 Promote로 운영에 반영한다. 기본값이 `in_process`라 예약 작업 동작은 같다 (차이: 오류를 삼키던 5개 작업의 실패 시 Discord 알림).
+2. Railway에 서비스 `strike_log_cron`을 만든다: 같은 저장소 `production` 브랜치, 빌드 `npm run build`, 시작 명령 `node dist/cron-runner.js`,
+   Settings → Cron Schedule `*/10 * * * *`(UTC), 위 변수 연결.
+3. 첫 실행 로그에 `ledger=on`(0번을 했을 때), `ok`, `done … fail=0`이 나오는지 본다. 이때는 API와 겹쳐 실행되지만 선점·멱등 처리로 중복 발송이 없다.
+4. API 변수에 `SCHEDULER_MODE=external`(+ 권장 `DB_POOL_IDLE_TIMEOUT_MS=60000`)을 넣고 재배포 → 부팅 로그 `[scheduler] mode=external jobs=0` 확인.
+5. API 서비스 Settings에서 Serverless를 켠다.
+6. 하루 동안 Railway Metrics에서 잠든 구간이 있는지, Cron 실행 기록에 10분마다 성공이 있는지 본다.
+
+### 되돌리기
+
+API `SCHEDULER_MODE=in_process`(또는 변수 삭제)로 바꾸고 재배포 → Serverless 끄기 → Cron 서비스 일시정지(스케줄 삭제). 코드는 되돌릴 필요 없다.
+순서가 바뀌어 잠깐 둘 다 돌아도 중복 발송은 없다.
+
+### 주간 확인 (대표, 주 1회)
+
+- Railway `strike_log_cron` 실행 기록에 실패·SKIPPED가 연속으로 없는지 (러너 자체가 안 돌면 Discord 알림도 오지 않는다).
+- Discord 오류 채널에 `Cron failed:`·`Cron runner:`(`예약 작업 지연` 포함) 알림이 없는지.
+- (실행 기록이 있을 때) `SELECT job_id, FROM_UNIXTIME(last_success_at_ms/1000) AS last_success, last_error FROM scheduled_job_runs;`로 작업마다 최근 성공이 있는지.
+

@@ -1,6 +1,5 @@
 import { HttpException, HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomInt } from 'crypto';
 import { EntityManager, LessThan, Not, Repository } from 'typeorm';
@@ -429,8 +428,9 @@ export class EmailService {
    * 가입·재설정은 생성 후 OTP_CONSUME_WINDOW_MS(30분) 안의 verified 기록만 쓰므로(#171),
    * 그보다 긴 보관 기간이 지난 행은 지워도 된다. 오답 횟수도 행에 있으므로 함께 사라진다.
    */
-  @Cron(CronExpression.EVERY_HOUR)
-  async purgeOldAuthRecords(): Promise<number> {
+  // 주기: scheduled-jobs/job-schedule.ts `email-auth-purge` (#564)
+  // opts.rethrow: 예약 실행기(ScheduledJobExecutor)가 실패를 알 수 있게 오류를 다시 던진다 (#564 QA).
+  async purgeOldAuthRecords(opts: { rethrow?: boolean } = {}): Promise<number> {
     const now = Date.now();
     try {
       const cutoff = new Date(now - EMAIL_AUTH_RETENTION_MS);
@@ -445,6 +445,7 @@ export class EmailService {
     } catch (err) {
       const error = err as Error;
       this.logger.error(`[purgeOldAuthRecords] cron failed: ${error.message}`, error.stack);
+      if (opts.rethrow) throw err;
       return 0;
     }
   }

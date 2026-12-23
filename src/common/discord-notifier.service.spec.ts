@@ -244,3 +244,35 @@ describe('DiscordNotifierService 부팅 알림 환경 표시 (#246 T7)', () => {
     expect(await startupDescription()).toContain('환경: `production`');
   });
 });
+
+describe('DiscordNotifierService.flush (#564)', () => {
+  const saved = process.env.DISCORD_ERROR_WEBHOOK_URL;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.DISCORD_ERROR_WEBHOOK_URL;
+    else process.env.DISCORD_ERROR_WEBHOOK_URL = saved;
+  });
+
+  it('void로 보낸 알림이 끝날 때까지 기다린다 (러너 종료 전 유실 방지)', async () => {
+    process.env.DISCORD_ERROR_WEBHOOK_URL = 'https://discord.test/err';
+    let resolveFetch!: (v: unknown) => void;
+    global.fetch = jest.fn(() => new Promise((r) => (resolveFetch = r))) as unknown as typeof fetch;
+    const svc = new DiscordNotifierService();
+    void svc.notifyError({ source: 'cron', title: 'Cron failed: x', message: 'm' });
+    let flushed = false;
+    const p = svc.flush(5000).then(() => (flushed = true));
+    await new Promise((r) => setImmediate(r));
+    expect(flushed).toBe(false);
+    resolveFetch({ ok: true, status: 204, statusText: '' });
+    await p;
+    expect(flushed).toBe(true);
+  });
+
+  it('보낼 것이 없으면 바로 끝나고, 응답이 없으면 timeoutMs 뒤 포기한다', async () => {
+    process.env.DISCORD_ERROR_WEBHOOK_URL = 'https://discord.test/err';
+    const svc = new DiscordNotifierService();
+    await expect(svc.flush(10)).resolves.toBeUndefined();
+    global.fetch = jest.fn(() => new Promise(() => {})) as unknown as typeof fetch;
+    void svc.notifyError({ source: 'cron', title: 'Cron failed: y', message: 'm' });
+    await expect(svc.flush(20)).resolves.toBeUndefined();
+  });
+});

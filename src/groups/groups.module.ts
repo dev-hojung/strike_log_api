@@ -44,6 +44,12 @@ import { ClubAccessGuard } from '../auth/club-access.guard';
     ClubEventsService,
     ClubAccessGuard,
   ],
-  exports: [GroupsService],
+  // 예약 작업 3개는 ScheduledJobsModule(#564)이 실행하므로 export.
+  exports: [
+    GroupsService,
+    TrialReminderService,
+    CreationRequestReminderService,
+    ClubEventReminderService,
+  ],
 })
 export class GroupsModule {}

@@ -1,5 +1,4 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, LessThanOrEqual, Repository } from 'typeorm';
 import {
@@ -45,7 +44,7 @@ export class CreationRequestReminderService {
     private readonly discord: DiscordNotifierService,
   ) {}
 
-  @Cron(CronExpression.EVERY_HOUR)
+  /** 수동 호출용(예외를 삼키고 Discord로 보고). 예약 실행은 ScheduledJobExecutor가 run()을 부른다 (#564). */
   async handleHourly() {
     try {
       await this.run();

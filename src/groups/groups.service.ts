@@ -29,6 +29,7 @@ import { BadgesService } from '../badges/badges.service';
 import { UsersService } from '../users/users.service';
 import { isPlatformAdmin } from '../common/admin';
 import { DiscordNotifierService } from '../common/discord-notifier.service';
+import { isCronRunnerProcess } from '../scheduled-jobs/runtime-role';
 
 @Injectable()
 export class GroupsService implements OnModuleInit {
@@ -633,8 +634,10 @@ export class GroupsService implements OnModuleInit {
   /**
    * 기존 Group row들의 체험판 필드를 backfill.
    * 서비스 부팅 시 1회 실행. 이미 채워진 row는 건너뜀.
+   * Cron 러너(10분마다 새로 뜨는 프로세스)에서는 건너뛴다 — API 부팅 때 이미 처리됨 (#564).
    */
   async onModuleInit() {
+    if (isCronRunnerProcess()) return;
     const rows = await this.groupRepository.find({
       where: { subscription_status: SubscriptionStatus.TRIAL },
       relations: ['members'],

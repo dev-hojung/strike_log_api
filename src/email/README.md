@@ -150,7 +150,7 @@
 - code가 null이면 해당 이메일의 verified 기록 전체를 소비(가입 compat 모드 전용)
 - 기존 `consumeOtp`(is_verified 미확인, 5분)는 삭제됨
 
-### `purgeOldAuthRecords(): Promise<number>` (Cron, 매시간)
+### `purgeOldAuthRecords(): Promise<number>` (예약 작업 `email-auth-purge`, 매시간 — #564)
 
 - `created_at`이 `EMAIL_AUTH_RETENTION_MS`(1시간)보다 오래된 `email_auth` 행을 인증 여부와 관계없이 삭제
 - 개인정보처리방침의 "인증 기록은 생성 후 24시간 이내 삭제" 고지의 근거. 보관 기간을 늘리면 방침도 갱신할 것

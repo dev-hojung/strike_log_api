@@ -13,5 +13,7 @@ import { SystemNoticesService } from './system-notices.service';
   ],
   controllers: [SystemNoticesController],
   providers: [SystemNoticesService],
+  // 매일 반복 공지 푸시를 예약 작업(#564 ScheduledJobsModule)에서 실행
+  exports: [SystemNoticesService],
 })
 export class SystemNoticesModule {}

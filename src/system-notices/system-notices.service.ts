@@ -1,5 +1,4 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 
@@ -84,8 +83,10 @@ export class SystemNoticesService {
    * repeat_daily=true 이면서 활성 윈도우 안에 있는 공지에 대해 푸시 재발송.
    * 같은 KST 날짜 중복 발송 방지 위해 last_pushed_at의 KST yyyy-MM-dd 비교.
    */
-  @Cron('0 0 * * *', { timeZone: 'UTC' })
-  async runDailyBroadcasts(): Promise<void> {
+  // 주기: scheduled-jobs/job-schedule.ts `system-notice-daily` (#564)
+  // opts.rethrow: 예약 실행기(ScheduledJobExecutor)가 실패를 알 수 있게 오류를 다시 던진다 (#564 QA).
+  //   이때 Discord 알림은 실행기가 같은 제목으로 1번 보내므로 여기서는 보내지 않는다.
+  async runDailyBroadcasts(opts: { rethrow?: boolean } = {}): Promise<void> {
     try {
       const now = new Date();
       const todayKst = this.ymdKst(now);
@@ -126,6 +127,7 @@ export class SystemNoticesService {
     } catch (err) {
       const error = err as Error;
       this.logger.error(`[runDailyBroadcasts] cron failed: ${error.message}`, error.stack);
+      if (opts.rethrow) throw err;
       void this.discord.notifyError({
         source: 'cron',
         title: 'Cron failed: runDailyBroadcasts',

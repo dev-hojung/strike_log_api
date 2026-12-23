@@ -7,11 +7,11 @@ import {
   OnGatewayConnection,
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
-import { Inject, forwardRef } from '@nestjs/common';
+import { Inject, OnModuleDestroy, forwardRef } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { Cron } from '@nestjs/schedule';
 import { Server, Socket } from 'socket.io';
 import { GameRoomsService } from './game-rooms.service';
+import { GameRoomsSweepTimer } from './game-rooms-sweep-timer';
 import { GameRoomMode, GameRoomStatus } from './entities/game-room.entity';
 import { toAuthenticatedUser } from '../auth/jwt.strategy';
 import type { JwtPayload, AuthenticatedUser } from '../auth/jwt.strategy';
@@ -40,7 +40,7 @@ interface AuthedSocketData {
  *    body의 user_id 대신 이 값을 신뢰한다.
  */
 @WebSocketGateway({ cors: true })
-export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy {
   @WebSocketServer()
   server!: Server;
 
@@ -50,6 +50,10 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
   // client.id → { userId, roomId } 매핑.
   // disconnect 시 어떤 유저가 어떤 방에서 나갔는지 역추적해 participants도 정리.
   private clientUserMap = new Map<string, { userId: string; roomId: string }>();
+
+  // 인증된 소켓이 있을 때만 30초마다 정리를 돌리는 타이머 (#564, 이전 @Cron 30초 대체).
+  // 연결이 없으면 타이머 0개 → API 서버가 Railway Serverless로 잠들 수 있다.
+  readonly sweepTimer = new GameRoomsSweepTimer(() => this.runSweep());
 
   constructor(
     private readonly gameRoomsService: GameRoomsService,
@@ -90,6 +94,9 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
       const data = client.data as AuthedSocketData;
       data.user = toAuthenticatedUser(payload);
       console.log(`[GameRooms] Client connected: ${client.id} (user=${payload.sub})`);
+      // 토큰 검증(await) 중에 이미 끊긴 소켓은 handleDisconnect가 먼저 돌았으므로 세지 않는다
+      // (세면 연결 수가 0으로 돌아오지 않아 타이머가 계속 돈다).
+      if (!client.disconnected) this.sweepTimer.onAuthenticated(client.id);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       // #124: 앱이 token_expired/token_invalid면 refresh 후 1회 재연결한다.
@@ -115,7 +122,7 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
     if (mapping) {
       const { userId, roomId } = mapping;
       // 즉시 leaveRoom 하지 않고 disconnected_at만 set. grace period 내 재접속 시 복원.
-      // 만료 시 service의 cron이 정리하면서 호스트 승계/빈방 삭제 처리.
+      // 만료 시 정리 타이머(sweepTimer)·Cron 러너가 정리하면서 호스트 승계/빈방 삭제 처리.
       try {
         await this.gameRoomsService.markDisconnected(roomId, userId);
         console.log(
@@ -138,6 +145,18 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
         this.roomClients.delete(roomId);
       }
     }
+    // markDisconnected 뒤에 알려야 마지막 정리(grace+5초 뒤)가 이 참가자를 확실히 정리한다.
+    this.sweepTimer.onDisconnected(client.id);
+  }
+
+  onModuleDestroy(): void {
+    this.sweepTimer.stop();
+  }
+
+  /** 정리 1회: 끊긴 참가자 leave + broadcast, 오래된·빈 방 삭제 */
+  private async runSweep(): Promise<void> {
+    await this.cleanupStalePeers();
+    await this.gameRoomsService.cleanupStaleEntries();
   }
 
   /**
@@ -167,10 +186,10 @@ export class GameRoomsGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   /**
-   * 매 30초마다 grace period가 지난 disconnected 참가자를 leaveRoom 처리하고
+   * grace period가 지난 disconnected 참가자를 leaveRoom 처리하고
    * 남은 참가자에게 roomStateUpdated를 broadcast한다.
+   * 인증된 소켓이 있을 때 sweepTimer가 30초마다 부른다 (#564).
    */
-  @Cron('*/30 * * * * *')
   async cleanupStalePeers(): Promise<void> {
     try {
       const stale = await this.gameRoomsService.getStalePeers();

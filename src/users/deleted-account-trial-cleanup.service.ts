@@ -1,5 +1,4 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { DeletedAccountTrial } from './entities/deleted-account-trial.entity';
@@ -65,8 +64,9 @@ export class DeletedAccountTrialCleanupService implements OnModuleInit {
     return ready;
   }
 
-  @Cron('0 40 4 * * *')
-  async purgeExpired(now: Date = new Date()): Promise<number> {
+  /** 매일 04:40 (주기: scheduled-jobs/job-schedule.ts `deleted-account-trial-purge`, #564) */
+  // opts.rethrow: 예약 실행기(ScheduledJobExecutor)가 실패를 알 수 있게 오류를 다시 던진다 (#564 QA).
+  async purgeExpired(now: Date = new Date(), opts: { rethrow?: boolean } = {}): Promise<number> {
     if (!isDeletedAccountTrialTableReady() && !(await this.refreshTableReady())) {
       return 0;
     }
@@ -83,6 +83,7 @@ export class DeletedAccountTrialCleanupService implements OnModuleInit {
       return n;
     } catch (e) {
       this.logger.error(`deleted_account_trials purge failed: ${(e as Error).message}`);
+      if (opts.rethrow) throw e;
       return 0;
     }
   }

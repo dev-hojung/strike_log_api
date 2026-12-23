@@ -19,6 +19,7 @@ import { DeletedAccountTrialCleanupService } from './deleted-account-trial-clean
   ],
   controllers: [UsersController],
   providers: [UsersService, DeletedAccountTrialCleanupService],
-  exports: [UsersService],
+  // DeletedAccountTrialCleanupService: 예약 작업(#564 ScheduledJobsModule)에서 사용
+  exports: [UsersService, DeletedAccountTrialCleanupService],
 })
 export class UsersModule {}

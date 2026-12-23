@@ -1,7 +1,6 @@
 import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThan, Repository } from 'typeorm';
+import { EntityManager, IsNull, LessThan, Repository } from 'typeorm';
 import { DiscordNotifierService } from '../common/discord-notifier.service';
 
 import { GroupMember } from '../groups/entities/group-member.entity';
@@ -79,7 +78,7 @@ export interface FinishResult {
  *
  * 영속화: game_rooms / game_room_participants 테이블.
  * 일시 disconnect는 participant 행을 즉시 지우지 않고 disconnected_at만 set하여
- * grace period 동안 재접속 허용. cron이 만료된 행을 정리한다.
+ * grace period 동안 재접속 허용. 정리 타이머(소켓 연결 중)·Cron 러너(연결 없음)가 만료된 행을 정리한다.
  */
 @Injectable()
 export class GameRoomsService {
@@ -87,6 +86,8 @@ export class GameRoomsService {
 
   /** 일시 disconnect 후 자동 leave 까지 허용하는 grace period */
   static readonly DISCONNECT_GRACE_MS = 30 * 1000;
+  /** Cron 러너가 끊긴 참가자를 정리하는 기준 (#564 QA 3차). API 타이머가 처리하지 못한 것만 맡는다 */
+  static readonly RUNNER_STALE_PEER_MS = 2 * 60 * 1000;
 
   /** waiting 상태로 1시간 이상 방치된 방 자동 정리 */
   static readonly STALE_WAITING_ROOM_MS = 60 * 60 * 1000;
@@ -550,31 +551,76 @@ export class GameRoomsService {
   /**
    * 사용자가 명시적으로 방에서 나감.
    * 호스트면 가장 먼저 들어온 다른 참가자에게 host 이전. 마지막 참가자면 방 삭제.
-   * DELETE → SELECT remaining → host UPDATE 를 동일 트랜잭션 안에서 수행.
+   * 방 행 잠금 → DELETE → SELECT remaining → host UPDATE 를 동일 트랜잭션 안에서 수행.
+   * 방 행을 먼저 잠그는 순서는 joinRoom·leaveRoomIfAbandoned와 같다(#564 QA 3차, 잠금 순서 통일로 교착 예방).
    */
   async leaveRoom(roomId: string, userId: string): Promise<void> {
     await this.roomRepository.manager.transaction(async (em) => {
-      await em.delete(GameRoomParticipant, {
-        room_id: roomId,
-        user_id: userId,
-      });
-      const remaining = await em.find(GameRoomParticipant, {
-        where: { room_id: roomId },
-        order: { joined_at: 'ASC' },
-      });
-      if (remaining.length === 0) {
-        await em.delete(GameRoom, { id: roomId });
-        return;
-      }
-      const room = await em.findOne(GameRoom, { where: { id: roomId } });
-      if (room && room.host_id === userId) {
-        room.host_id = remaining[0].user_id;
-        await em.save(room);
-        this.logger.log(
-          `host succession in room=${roomId}: → ${remaining[0].user_id}`,
-        );
-      }
+      const room = await this.lockRoom(em, roomId);
+      await this.leaveInTx(em, room, roomId, userId);
     });
+  }
+
+  /**
+   * Cron 러너(#564) 전용 퇴장 처리. 방 행을 잠근 뒤 다시 확인해서 아래를 모두 만족할 때만 leave한다.
+   *  - 그 참가자가 아직 끊긴 상태이고 끊긴 시각이 cutoff보다 이르다
+   *  - 같은 방에 연결된 참가자(disconnected_at IS NULL)가 한 명도 없다
+   * 연결된 참가자가 있는 방은 API의 GameRoomsSweepTimer(30초)가 leave + roomStateUpdated broadcast를 맡는다.
+   * 러너는 broadcast할 수 없으므로 그런 방을 건드리면 남은 참가자 화면이 갱신되지 않는다(QA #564 중간).
+   * joinRoom도 같은 방 행을 pessimistic_write로 잠그므로, 재접속과 러너 정리가 겹치면 둘 중 하나가 먼저 끝난다:
+   *  - 러너가 먼저 → 재접속한 사용자는 이미 정리된 상태를 joinRoom 뒤 broadcast로 받는다
+   *  - 재접속이 먼저 → 러너는 연결된 참가자를 보고 건너뛴다
+   * 반환값: leave했으면 true.
+   */
+  async leaveRoomIfAbandoned(roomId: string, userId: string, cutoff: Date): Promise<boolean> {
+    return this.roomRepository.manager.transaction(async (em) => {
+      const room = await this.lockRoom(em, roomId);
+      const p = await em.findOne(GameRoomParticipant, {
+        where: { room_id: roomId, user_id: userId },
+      });
+      if (!p || !p.disconnected_at) return false;
+      if (new Date(p.disconnected_at).getTime() >= cutoff.getTime()) return false;
+      const connected = await em.count(GameRoomParticipant, {
+        where: { room_id: roomId, disconnected_at: IsNull() },
+      });
+      if (connected > 0) return false;
+      await this.leaveInTx(em, room, roomId, userId);
+      return true;
+    });
+  }
+
+  private lockRoom(em: EntityManager, roomId: string): Promise<GameRoom | null> {
+    return em.findOne(GameRoom, {
+      where: { id: roomId },
+      lock: { mode: 'pessimistic_write' },
+    });
+  }
+
+  private async leaveInTx(
+    em: EntityManager,
+    room: GameRoom | null,
+    roomId: string,
+    userId: string,
+  ): Promise<void> {
+    await em.delete(GameRoomParticipant, {
+      room_id: roomId,
+      user_id: userId,
+    });
+    const remaining = await em.find(GameRoomParticipant, {
+      where: { room_id: roomId },
+      order: { joined_at: 'ASC' },
+    });
+    if (remaining.length === 0) {
+      await em.delete(GameRoom, { id: roomId });
+      return;
+    }
+    if (room && room.host_id === userId) {
+      room.host_id = remaining[0].user_id;
+      await em.save(room);
+      this.logger.log(
+        `host succession in room=${roomId}: → ${remaining[0].user_id}`,
+      );
+    }
   }
 
   /**
@@ -598,26 +644,72 @@ export class GameRoomsService {
   }
 
   // ─── Cleanup ──────────────────────────────────────────────
+  //
+  // 정리 작업 (#564에서 @Cron 30초 → 필요할 때만 실행으로 변경):
+  //   1) grace period 지난 disconnected 참가자 leave (호스트 승계 / 빈 방 삭제)
+  //   2) waiting 상태로 1시간 이상 방치된 방 삭제
+  //   3) playing/finished 상태로 6시간 이상 지난 방 삭제
+  //   4) 참가자 0명인 방 삭제
+  // - 소켓 연결이 있을 때: gateway의 GameRoomsSweepTimer가 30초마다 1)+broadcast, 2~4)를 실행.
+  // - 연결이 없을 때(서버 재시작·잠들기 뒤 남은 것): Cron 러너의 game-rooms-sweep이 10분마다
+  //   sweepStale()로 1)~4)를 실행. broadcast할 수 없으므로 1)은 2분 넘게 끊겼고 방에 연결된 참가자가
+  //   없는 경우만 처리한다 (leaveRoomIfAbandoned, 방 행 잠금 안에서 다시 확인).
 
   /**
-   * 매 30초마다:
-   *   1) grace period 지난 disconnected 참가자 leave (호스트 승계 / 빈 방 삭제)
-   *   2) waiting 상태로 1시간 이상 방치된 방 삭제
-   *   3) playing/finished 상태로 6시간 이상 지난 방 삭제
+   * 끊긴 시각이 cutoff보다 이른 참가자 목록 (기본 cutoff = 지금 - grace period).
+   * gateway의 정리 타이머에서 leaveRoom + broadcast를 처리한다.
    */
-  /**
-   * grace period가 지난 disconnected 참가자 목록을 반환한다.
-   * gateway의 cron에서 leaveRoom + broadcast를 처리한다.
-   */
-  async getStalePeers(): Promise<GameRoomParticipant[]> {
-    const graceCutoff = new Date(Date.now() - GameRoomsService.DISCONNECT_GRACE_MS);
+  async getStalePeers(
+    cutoff: Date = new Date(Date.now() - GameRoomsService.DISCONNECT_GRACE_MS),
+  ): Promise<GameRoomParticipant[]> {
     return this.participantRepository.find({
-      where: { disconnected_at: LessThan(graceCutoff) as unknown as Date },
+      where: { disconnected_at: LessThan(cutoff) as unknown as Date },
     });
   }
 
-  @Cron('*/30 * * * * *')
-  async cleanupStaleEntries(): Promise<void> {
+  /**
+   * 소켓 연결이 없을 때 쓰는 보조 정리 (#564, Cron 러너 game-rooms-sweep).
+   * RUNNER_STALE_PEER_MS(2분)보다 오래 끊긴 참가자 중, 방에 연결된 참가자가 없는 경우만
+   * leaveRoomIfAbandoned로 정리(broadcast 없음)한 뒤 오래된·빈 방을 지운다.
+   * - 2분: API가 깨어 있으면 30초 타이머·마지막 정리(35초)가 먼저 처리하므로, 러너는 API가 처리하지 못한
+   *   것(재시작·잠들기 뒤 남은 것)만 맡는다. 서로 다른 컨테이너 시계 차이에도 여유가 있다.
+   * - 연결된 참가자가 있는 방은 건너뛴다(QA #564 중간: 러너가 먼저 leave하면 API가 broadcast하지 못함).
+   * 참가자 1명 처리 실패는 건너뛰고 계속한다. 반환값은 leave 처리한 참가자 수.
+   * opts.rethrow(예약 실행기, #564 QA): 방 정리가 실패했거나 leave 실패가 1건이라도 있으면
+   * 끝까지 처리한 뒤 오류를 던져 러너가 실패(exit 1)로 기록하게 한다.
+   */
+  async sweepStale(opts: { rethrow?: boolean; now?: Date } = {}): Promise<number> {
+    let left = 0;
+    let skipped = 0;
+    let leaveFailed = 0;
+    let firstLeaveError = '';
+    const cutoff = new Date(
+      (opts.now ?? new Date()).getTime() - GameRoomsService.RUNNER_STALE_PEER_MS,
+    );
+    const stale = await this.getStalePeers(cutoff);
+    for (const p of stale) {
+      try {
+        if (await this.leaveRoomIfAbandoned(p.room_id, p.user_id, cutoff)) left++;
+        else skipped++;
+      } catch (e) {
+        leaveFailed++;
+        firstLeaveError ||= (e as Error).message;
+        this.logger.warn(`[sweepStale] leaveRoom failed: ${(e as Error).message}`);
+      }
+    }
+    await this.cleanupStaleEntries(opts);
+    if (left > 0 || skipped > 0) {
+      this.logger.log(`[sweepStale] stale peers left=${left} skipped(active room)=${skipped}`);
+    }
+    if (opts.rethrow && leaveFailed > 0) {
+      throw new Error(`[sweepStale] leaveRoom failed ${leaveFailed}건: ${firstLeaveError}`);
+    }
+    return left;
+  }
+
+  // opts.rethrow: 예약 실행기가 실패를 알 수 있게 오류를 다시 던진다(이때 Discord는 실행기가 보냄).
+  // 게이트웨이 30초 타이머는 옵션 없이 불러 #564 이전처럼 로그·Discord만 남긴다.
+  async cleanupStaleEntries(opts: { rethrow?: boolean } = {}): Promise<void> {
     try {
       const waitingCutoff = new Date(
         Date.now() - GameRoomsService.STALE_WAITING_ROOM_MS,
@@ -650,6 +742,7 @@ export class GameRoomsService {
     } catch (err) {
       const error = err as Error;
       this.logger.error(`[cleanupStaleEntries] cron failed: ${error.message}`, error.stack);
+      if (opts.rethrow) throw err;
       void this.discord.notifyError({
         source: 'cron',
         title: 'Cron failed: cleanupStaleEntries',

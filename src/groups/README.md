@@ -218,9 +218,10 @@ OWNER(클럽장) > STAFF(운영진) > MEMBER(일반멤버)
 
 ### ClubEventReminderService (`club-event-reminder.service.ts`)
 
-정기전 사전 알림 스케줄러. **10분마다**(`@Cron('0 */10 * * * *')`) 실행.
+정기전 사전 알림 스케줄러. **10분마다** 실행 (API 안 `0 */10 * * * *` 또는 Railway Cron 러너 매 회차 — 루트 README 「예약 작업(스케줄러)」, #564).
 - `scheduled` + `reminder_sent=false` 이면서 시작이 임박한(기본 **60분 전**, 과거 grace 120분) 정기전을 스캔.
-- 해당 정기전 **참가자(RSVP 확정자) 전원**에게 `CLUB_EVENT_REMINDER` 알림 1회 발송 후 `reminder_sent=true` 마킹(중복 방지).
+- **먼저 선점, 그다음 발송 (#564).** 조건부 UPDATE(`reminder_sent=false → true`)가 affected=1인 정기전만 **참가자(RSVP 확정자) 전원**에게 `CLUB_EVENT_REMINDER` 알림 1회 발송. API와 러너가 겹쳐 돌아도 한 쪽만 보낸다.
+- 발송(참가자 조회·`createBulk`)이 실패하면 `reminder_sent=false`로 되돌리고 오류를 던진다 → Discord 오류 알림 + 다음 회차 재시도.
 - 푸시 `targetId = "groupId:eventId"` → 앱에서 파싱해 정기전 상세(순위표)로 딥링크.
 - TZ: `event_date`(나이브 로컬)를 서버 로컬 시각과 비교. 크론 10분 주기 여유로 경계 오차 흡수.
 

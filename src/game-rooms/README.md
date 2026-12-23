@@ -7,6 +7,10 @@
 - **메모리 기반 방 관리**: 활성 게임 방을 메모리에 저장
 - **실시간 점수 동기화**: 참가자 점수 및 통계(strikes, spares, opens) 업데이트
 - **연결 추적**: 클라이언트 disconnect 시 자동 정리
+- **정리 타이머 (#564)**: 끊긴 참가자는 grace 30초 뒤 leave(호스트 승계·빈 방 삭제), 대기방 1시간·진행/종료 방 6시간 뒤 삭제.
+  인증된 소켓이 1개 이상일 때만 `GameRoomsSweepTimer`가 30초마다 돌고(남은 참가자에게 `roomStateUpdated` broadcast),
+  0개가 되면 35초 뒤 마지막 1번 후 멈춘다. 연결이 없을 때 남은 것은 Railway Cron 러너 `game-rooms-sweep`(10분)이 정리한다.
+  러너는 broadcast할 수 없어 2분 넘게 끊겼고 같은 방에 연결된 참가자가 없는 경우만 `leaveRoomIfAbandoned`(방 행 잠금 후 재확인)로 정리한다 (#564 QA 3차).
 
 ## WebSocket 이벤트
 

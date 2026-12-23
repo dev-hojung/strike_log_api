@@ -472,6 +472,9 @@ describe('#209 탈퇴 계정 클럽 체험 기록', () => {
         new DeletedAccountTrialCleanupService(bad as any).purgeExpired(),
       ).resolves.toBe(0);
       expect(errorSpy).toHaveBeenCalled();
+      // #564 QA: 예약 실행기는 rethrow로 불러 실패를 러너 종료 코드에 남긴다
+      const strict = new DeletedAccountTrialCleanupService(bad as never);
+      await expect(strict.purgeExpired(undefined, { rethrow: true })).rejects.toThrow('db down');
     });
 
     it('보관 기간 안의 행은 남기고 지난 행만 지운다 (키가 없어도)', async () => {

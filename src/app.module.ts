@@ -23,6 +23,7 @@ import { DiscordNotifierModule } from './common/discord-notifier.module';
 import { AllExceptionsFilter } from './common/all-exceptions.filter';
 import { buildEnvFilePaths } from './common/runtime-env';
 import { buildTypeOrmOptions } from './database/typeorm-options';
+import { InProcessSchedulerModule } from './scheduled-jobs/in-process-scheduler.module';
 
 @Module({
   imports: [
@@ -34,6 +35,8 @@ import { buildTypeOrmOptions } from './database/typeorm-options';
       envFilePath: buildEnvFilePaths(),
       cache: false,
     }),
+    // 예약 작업은 @Cron 데코레이터 대신 InProcessSchedulerModule이 SCHEDULER_MODE에 따라 등록한다 (#564).
+    // external이면 등록 0개 → Railway Cron 러너(src/cron-runner.ts)가 실행.
     ScheduleModule.forRoot(),
     // 비정상 호출(과다 요청) 차단용 rate limiter.
     // 두 개의 시간창을 전역에 두고, 민감 라우트는 @Throttle로 더 빡빡하게 덮어쓴다.
@@ -63,6 +66,7 @@ import { buildTypeOrmOptions } from './database/typeorm-options';
     SystemNoticesModule,
     InquiriesModule,
     AppConfigModule,
+    InProcessSchedulerModule,
   ],
   controllers: [AppController],
   providers: [

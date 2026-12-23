@@ -29,9 +29,12 @@ describe('GameRoomsGateway', () => {
     getRoomState: jest.Mock;
     leaveRoom: jest.Mock;
     markDisconnected: jest.Mock;
+    getStalePeers: jest.Mock;
+    cleanupStaleEntries: jest.Mock;
   };
   let groupsService: { hasActiveClubAccess: jest.Mock };
   let discord: { notifyError: jest.Mock };
+  let jwt: { verifyAsync: jest.Mock };
 
   /** client.id + 인증 user가 부착된 Socket 목 생성 */
   const createMockClient = (id: string, userId: string): Socket =>
@@ -46,6 +49,8 @@ describe('GameRoomsGateway', () => {
   let originalAdminUserIds: string | undefined;
 
   afterEach(() => {
+    // 정리 타이머(#564)가 테스트 사이에 남지 않게
+    gateway?.onModuleDestroy();
     if (originalAdminUserIds === undefined) {
       delete process.env.ADMIN_USER_IDS;
     } else {
@@ -64,6 +69,8 @@ describe('GameRoomsGateway', () => {
       getRoomState: jest.fn().mockResolvedValue(undefined),
       leaveRoom: jest.fn().mockResolvedValue(undefined),
       markDisconnected: jest.fn().mockResolvedValue(undefined),
+      getStalePeers: jest.fn().mockResolvedValue([]),
+      cleanupStaleEntries: jest.fn().mockResolvedValue(undefined),
     };
     groupsService = {
       hasActiveClubAccess: jest.fn().mockResolvedValue(true),
@@ -76,9 +83,7 @@ describe('GameRoomsGateway', () => {
         { provide: GameRoomsService, useValue: service },
         {
           provide: JwtService,
-          useValue: {
-            verifyAsync: jest.fn(),
-          },
+          useValue: (jwt = { verifyAsync: jest.fn() }),
         },
         { provide: DiscordNotifierService, useValue: discord },
         { provide: UsersService, useValue: {} },
@@ -250,7 +255,7 @@ describe('GameRoomsGateway', () => {
       await gateway.handleDisconnect(guest);
 
       // 운영 코드는 즉시 leaveRoom하지 않고 grace period로 표시한다 (game-rooms.gateway.ts:117-126).
-      // 실제 participants 제거는 cron(cleanupStalePeers, :173-196)이 담당한다.
+      // 실제 participants 제거는 정리 타이머(cleanupStalePeers, #564)가 담당한다.
       expect(service.markDisconnected).toHaveBeenCalledWith('room-abc', 'guest-1');
       expect(service.leaveRoom).not.toHaveBeenCalled();
       // 남은 호스트에게 상태 업데이트 전파
@@ -266,6 +271,67 @@ describe('GameRoomsGateway', () => {
       const client = createMockClient('unregistered', 'ghost');
       await expect(gateway.handleDisconnect(client)).resolves.toBeUndefined();
       expect(service.markDisconnected).not.toHaveBeenCalled();
+    });
+  });
+  // ─── 정리 타이머 (#564) ──────────────────────────────────────
+  describe('정리 타이머 (#564: 연결이 있을 때만)', () => {
+    const handshakeClient = (id: string, token?: string, disconnected = false): Socket =>
+      ({
+        id,
+        emit: jest.fn(),
+        disconnect: jest.fn(),
+        disconnected,
+        data: {},
+        handshake: { auth: token ? { token } : {}, headers: {} },
+      }) as unknown as Socket;
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('연결이 없으면 타이머 0개', () => {
+      expect(gateway.sweepTimer.activeTimerCount).toBe(0);
+    });
+
+    it('인증 성공 연결 → 30초마다 끊긴 참가자 정리 + 오래된 방 정리, 끊으면 35초 뒤 마지막 1번 후 0개', async () => {
+      jwt.verifyAsync.mockResolvedValue({ sub: 'u1', email: 'u1@test', ver: 2, sid: 's' });
+      const c = handshakeClient('s1', 'tok');
+      await gateway.handleConnection(c);
+      expect(gateway.sweepTimer.activeTimerCount).toBe(1);
+
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(service.getStalePeers).toHaveBeenCalledTimes(1);
+      expect(service.cleanupStaleEntries).toHaveBeenCalledTimes(1);
+
+      await gateway.handleDisconnect(c);
+      await jest.advanceTimersByTimeAsync(35_000);
+      expect(service.getStalePeers).toHaveBeenCalledTimes(2);
+      expect(gateway.sweepTimer.activeTimerCount).toBe(0);
+    });
+
+    it('토큰 없음·검증 실패 연결은 타이머를 켜지 않는다', async () => {
+      await gateway.handleConnection(handshakeClient('s2'));
+      jwt.verifyAsync.mockRejectedValue(new Error('invalid signature'));
+      await gateway.handleConnection(handshakeClient('s3', 'bad'));
+      expect(gateway.sweepTimer.activeTimerCount).toBe(0);
+    });
+
+    it('검증 중에 이미 끊긴 소켓은 세지 않는다', async () => {
+      jwt.verifyAsync.mockResolvedValue({ sub: 'u1', email: 'u1@test' });
+      await gateway.handleConnection(handshakeClient('s4', 'tok', true));
+      expect(gateway.sweepTimer.connectedCount).toBe(0);
+      expect(gateway.sweepTimer.activeTimerCount).toBe(0);
+    });
+
+    it('정리 시 끊긴 참가자를 leave하고 남은 참가자에게 broadcast한다', async () => {
+      service.createRoom.mockResolvedValue('room-abc');
+      const host = createMockClient('socket-host', 'host-1');
+      await gateway.handleCreateRoom({ nickname: '호스트' }, host);
+      service.getStalePeers.mockResolvedValue([{ room_id: 'room-abc', user_id: 'guest-1' }]);
+      service.getRoomState.mockResolvedValue({ roomId: 'room-abc', participants: {} });
+      (host.emit as jest.Mock).mockClear();
+      await gateway.cleanupStalePeers();
+      expect(service.leaveRoom).toHaveBeenCalledWith('room-abc', 'guest-1');
+      expect(host.emit).toHaveBeenCalledWith('roomStateUpdated', expect.any(Object));
     });
   });
 });

@@ -8,7 +8,6 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Cron } from '@nestjs/schedule';
 import { IsNull, MoreThan, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { AuthSession } from './entities/auth-session.entity';
@@ -299,9 +298,9 @@ export class AuthSessionService {
     );
   }
 
-  /** 매일 04:30 — 폐기·만료 후 30일 지난 행 삭제 */
-  @Cron('0 30 4 * * *')
-  async cleanupExpired(): Promise<void> {
+  /** 매일 04:30 — 폐기·만료 후 30일 지난 행 삭제 (주기: scheduled-jobs/job-schedule.ts `auth-session-cleanup`, #564) */
+  // opts.rethrow: 예약 실행기(ScheduledJobExecutor)가 실패를 알 수 있게 오류를 다시 던진다 (#564 QA).
+  async cleanupExpired(opts: { rethrow?: boolean } = {}): Promise<void> {
     const cutoff = new Date(this.now().getTime() - 30 * DAY_MS);
     try {
       const res = await this.sessions
@@ -315,6 +314,7 @@ export class AuthSessionService {
       if (res.affected) this.logger.log(`cleanup deleted=${res.affected}`);
     } catch (e) {
       this.logger.error(`cleanup failed: ${(e as Error).message}`);
+      if (opts.rethrow) throw e;
     }
   }
 

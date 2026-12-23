@@ -56,7 +56,7 @@ curl -X POST https://strikelogapi-production.up.railway.app/system-notices \
 
 ## 매일 반복 푸시
 
-`repeat_daily = true`인 공지는 `@Cron('0 0 * * *', { timeZone: 'UTC' })` = KST 09:00에 한 번씩 자동 발송.
+`repeat_daily = true`인 공지는 매일 UTC 00:00 = KST 09:00에 한 번씩 자동 발송 (예약 작업 `system-notice-daily`: API 안 `0 0 * * *` UTC 또는 Railway Cron 러너 — 루트 README 「예약 작업(스케줄러)」, #564).
 같은 KST 날짜에 두 번 안 보내도록 `last_pushed_at` 컬럼으로 idempotency 보장.
 
 종료 조건:

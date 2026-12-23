@@ -112,6 +112,8 @@ export class DiscordNotifierService implements OnModuleInit {
   private readonly lastSent = new Map<string, number>();
   /** 이미 Discord로 보낸 생성 클럽 ID (같은 클럽 중복 발송 방지, #206) */
   private readonly sentClubCreatedIds = new Set<number>();
+  /** 발송 중인 webhook 요청 (flush용, #564) */
+  private readonly inFlight = new Set<Promise<boolean>>();
 
   private static readonly CLUB_DESC_MAX_LEN = 200;
   private static readonly CLUB_NAME_MAX_LEN = 100;
@@ -365,7 +367,37 @@ export class DiscordNotifierService implements OnModuleInit {
    * 호출 실패는 warn으로 흘려보내고 throw 금지(재귀 방지).
    * 반환값: 2xx 응답이면 true, 그 외(응답 오류·네트워크 실패)는 false.
    */
-  private async sendEmbed(
+  private sendEmbed(
+    channel: ChannelConfig,
+    embed: DiscordEmbed,
+    opts: { withMention: boolean; restrictMentions?: boolean },
+  ): Promise<boolean> {
+    // 발송 중인 요청을 추적해 flush()가 기다릴 수 있게 한다 (#564, 러너 종료 전 유실 방지).
+    const p = this.postEmbed(channel, embed, opts);
+    this.inFlight.add(p);
+    void p.finally(() => this.inFlight.delete(p));
+    return p;
+  }
+
+  /**
+   * 발송 중인 webhook 요청이 끝날 때까지 기다린다 (#564).
+   * 여러 서비스가 `void notifyError(...)`로 보내므로, 작업 후 바로 process.exit 하는
+   * Cron 러너는 종료 전에 이걸 불러야 알림이 유실되지 않는다. 최대 timeoutMs까지만 기다린다.
+   */
+  async flush(timeoutMs = 10_000): Promise<void> {
+    if (this.inFlight.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([Promise.allSettled([...this.inFlight]).then(() => undefined), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async postEmbed(
     channel: ChannelConfig,
     embed: DiscordEmbed,
     opts: { withMention: boolean; restrictMentions?: boolean },
